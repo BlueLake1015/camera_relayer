@@ -1,7 +1,7 @@
 # Camera Relayer
 
 Receives the streams of cameras and passes them on encrypted and signed, over RTSP, RTMP, SRT,
-HLS, DASH and RTP. The encryption keys and the signing key are changed on a schedule while the
+HLS, DASH, WebRTC and RTP. The encryption keys and the signing key are changed on a schedule while the
 streams keep running. Setup and monitoring are done with a Qt application. Runs on Linux and
 Windows.
 
@@ -10,7 +10,7 @@ Windows.
 ```
  cameras                        ┌────────── camera-relayer ──────────┐             receivers
  RTSP  RTMP  SRT  RTP   ───────►│ one form ─► check ─► sign ─► encrypt │───────► players, recorders,
- HLS   DASH  HTTP  UDP          │ H.264/H.265  source   ONVIF   per    │         video management,
+ HLS   DASH  HTTP  WebRTC       │ H.264/H.265  source   ONVIF   per    │         video management,
  another relay                  │                       SEI   protocol │         another relay
                                 └──── settings · keys · tokens ────────┘
                                                   ▲ HTTPS
@@ -38,8 +38,9 @@ If no relay is running on the computer, the interface offers to start it, and si
 password that a new relay makes for itself. Choose your own under **Settings > Change password**.
 The relay goes on when the window is closed; **Relay > Stop relay** ends it.
 
-Add a camera, create an access token for each receiver under **Keys and access**, and copy the
-addresses from the page of the camera.
+Add a camera: **Find cameras** in its dialog searches the network for ONVIF cameras and fills in
+the address of a stream. Create an access token for each receiver under **Keys and access**, and
+copy the addresses from the page of the camera.
 
 ### As a service
 
@@ -71,6 +72,7 @@ Without the interface, a browser shows the same functions at `https://<address>:
 | SRT | AES-256 | Open connections renew their stream key about once per interval. New connections need the new passphrase; the old one is accepted for another minute if the stream id has `k=<old key number>` |
 | HLS | AES-128, one key per interval | The playlist names the new key; players fetch it |
 | DASH | Common Encryption (AES-128-CTR) with W3C Clear Key | A new Period with a new key id; players fetch its key |
+| WebRTC | DTLS 1.2 and SRTP, keys agreed on for each connection | A connection cannot change its keys. It stays open until the change after the next one; players connect again before that. The page for browsers does so without a gap |
 | RTP | SRTP, AES_CM_128_HMAC_SHA1_80 | New key and SSRC. Receivers need the new SDP file |
 
 If a camera is encrypted, which is the default, its unencrypted outputs are refused. All keys are
@@ -101,21 +103,33 @@ one (**Signature of the source** in the camera's settings).
 
 | Source | |
 |---|---|
-| The relay connects to the camera | `rtsp(s)://`, `rtmp(s)://`, `srt://`, `http(s)://` with HLS, DASH, MJPEG, FLV or TS, MPEG-TS over `udp://` and `rtp://` |
-| The camera sends to the relay | RTMP(S), RTSP(S) or SRT with a publish key |
+| The relay connects to the camera | `rtsp(s)://` over TCP, UDP, multicast or an HTTP tunnel, `rtmp(s)://`, `srt://`, `http(s)://` with HLS, DASH, MJPEG, FLV or TS, MPEG-TS over `udp://` and `rtp://` (also multicast), WebRTC with `whep(s)://` |
+| ONVIF cameras (Profiles S and T) | Found in the network of the relay, which then uses their RTSP address |
+| The camera sends to the relay | RTMP(S), RTSP(S), SRT or WebRTC (WHIP) with a publish key |
 | RTP packets | Described by an SDP, also SRTP with keys in the SDP |
 | Another camera relayer | Any of the six protocols. Fetches the keys itself and follows their changes |
 
-H.264 and H.265 are passed on as they are. Other video (MJPEG, MPEG-4 Part 2, ...) is converted to
-H.264. Audio is passed on unchanged over RTSP and RTP; for the other protocols everything except
-AAC, such as G.711 and G.726, is converted to AAC.
+User and password go into the address, `rtsp://user:password@camera/...`. For servers that want a
+token over WebRTC it is `wheps://:token@host/...`.
+
+H.264 and H.265 are passed on as they are. Other video (MJPEG, MPEG-4 Part 2, AV1, VP8, ...) is
+converted to H.264. Audio is passed on unchanged over RTSP and RTP. WebRTC gets Opus or G.711, the
+other protocols AAC; what does not fit is converted.
 
 ## Receivers
+
+**In a browser**, without any program and with much less delay than HLS or DASH: open the address
+"Browser" from the page of the camera. The computer has to trust the root certificate of the relay,
+or the relay needs a certificate of its own.
 
 ```bash
 ffplay  -rtsp_transport tcp -ca_file root.pem "rtsps://relay:8322/live/gate?token=TOKEN"
 ffplay  "srt://relay:9000?mode=caller&streamid=live/gate%3Ftoken%3DTOKEN&passphrase=PASSPHRASE"
 ```
+
+WebRTC players use WHEP, `https://relay:8443/whep/<camera>`, with the access token as bearer token
+or `?token=`. The header `Relay-Renew` in the answer says after how many seconds a new connection
+gets the next key.
 
 RTSP clients that only have fields for user and password: any user, and the token as password.
 
@@ -135,6 +149,13 @@ addresses in the playlist, Clear Key licenses at `/dash/<camera>/license`.
   HLS for the others, or change the keys of the camera by hand.
 - SRTP does not transmit its rollover counter. A receiver other than this relay that starts more
   than 65,536 packets after a key change cannot decrypt until the next one.
+- WebRTC cannot carry B-frames, and not every browser can play H.265. Such connections are refused
+  with an explanation. The other protocols are not affected.
+- WebRTC needs UDP port 8189 of the relay to be reachable, directly or by port forwarding with the
+  outer address as **Public host name**. STUN and TURN servers are not used.
+- DASH from other servers must not be encrypted, and must be divided into segments.
+- Of ONVIF only the search, the stream addresses and the signatures are used: no camera movement, no
+  events, no analytics data.
 - The relay listens on IPv4.
 
 ## Files
@@ -153,9 +174,10 @@ Forgotten password: stop the relay and run `camera-relayer --set-password` with 
 
 | Port | | Port | |
 |---|---|---|---|
-| 8443 | Interface, HLS, DASH, keys (HTTPS) | 1936 / 1935 | RTMPS / RTMP |
+| 8443 | Interface, HLS, DASH, WHIP, WHEP, keys (HTTPS) | 1936 / 1935 | RTMPS / RTMP |
 | 8090 | The same without TLS, only for this computer | 9000/udp | SRT |
-| 8322 / 8554 | RTSPS / RTSP | 20000-20999/udp | RTSP over UDP, only without encryption |
+| 8322 / 8554 | RTSPS / RTSP | 8189/udp | WebRTC |
+| | | 20000-20999/udp | RTSP over UDP, only without encryption |
 
 ## Build
 
@@ -184,14 +206,16 @@ scripts/remote_windows.sh user@windows-pc ~/.ssh/key -VS 2022 -Test -Package
 `cmake --preset vs2022 -DCMAKE_PREFIX_PATH=C:\Qt\6.8.3\msvc2022_64` creates a solution for Visual
 Studio in `build-vs2022`. The preset `windows-cross` compiles the relay with MinGW on Linux.
 
-The tests need Python 3 and take less than a minute:
+The tests need Python 3 and take about a minute:
 
 | Test | |
 |---|---|
-| `unit` | SRTP against RFC 3711, signatures across key changes and with manipulated video, TLS key updates, stored secrets, input validation |
+| `unit` | SRTP against RFC 3711, signatures across key changes and with manipulated video, TLS key updates, stored secrets, input validation, DASH manifests, STUN against RFC 5769, WebRTC connections |
 | `e2e_chain` | One relay receives from another over all six protocols during changes of all keys |
 | `e2e_players` | FFmpeg records every protocol across a key change, and the signatures of the recordings are checked |
 | `e2e_inputs` | Unencrypted sources, refused access, revoked keys, restart |
+| `e2e_cameras` | 26 simulated cameras: RTSP over UDP, multicast and HTTP, digest logins, MJPEG, FLV and TS over HTTP, UDP, SRT, HLS, DASH of another server in four forms, ONVIF |
+| `e2e_webrtc` | WHIP from FFmpeg, WHIP and WHEP between relays, also with 3 % of the packets lost, signatures and sound afterwards, keys, refusals |
 | `e2e_ui` | The interface, used like by a person: first start, cameras, live picture, keys, tokens, settings, connection over HTTPS |
 
 ## Source map
@@ -202,10 +226,12 @@ The tests need Python 3 and take less than a minute:
 | [src/relay/SecureStage.cpp](src/relay/SecureStage.cpp) | From the camera to signed video in one form |
 | [src/relay/Packager.cpp](src/relay/Packager.cpp) | HLS and DASH with changing keys |
 | [src/relay/Upstream.cpp](src/relay/Upstream.cpp), [PushOutput.cpp](src/relay/PushOutput.cpp), [Rtp.cpp](src/relay/Rtp.cpp) | Input from another relay, output to other servers, SRTP |
+| [src/relay/Dash.cpp](src/relay/Dash.cpp), [Onvif.cpp](src/relay/Onvif.cpp) | DASH manifests of other servers, search for ONVIF cameras |
+| [src/webrtc/](src/webrtc) | WebRTC: [Peer.cpp](src/webrtc/Peer.cpp) is one connection (ICE, DTLS, SRTP, lost packets), [Server.cpp](src/webrtc/Server.cpp) WHIP and WHEP for others, [Client.cpp](src/webrtc/Client.cpp) the same towards other servers |
 | [src/security/](src/security) | Key intervals, certificates, ONVIF signatures, SRTP, encryption of the files |
 | [src/http/WebServer.cpp](src/http/WebServer.cpp) | Interface for programs, HLS and DASH delivery, keys for receivers |
 | [app/src/MainWindow.cpp](app/src/MainWindow.cpp), [Pages.cpp](app/src/Pages.cpp), [Dialogs.cpp](app/src/Dialogs.cpp) | The Qt interface |
 | [app/src/Api.cpp](app/src/Api.cpp), [VideoView.cpp](app/src/VideoView.cpp) | Its connection to the relay and the live picture |
-| [web/](web) | The same functions for a browser (plain JavaScript, no build step) |
+| [web/](web) | The same functions for a browser (plain JavaScript, no build step). `watch.html` is the live picture alone |
 | [engine/](engine) | Stream hub and the RTMP, RTSP and SRT servers, taken from the MSP server and extended with TLS and changing keys |
 | [third_party/](third_party) | [Licences](THIRD_PARTY_LICENSES.md) |

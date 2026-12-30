@@ -1,18 +1,22 @@
 // Unit tests: unit <folder for temporary files> [H.264 or H.265 clips ...]
 #include <cstdio>
+#include <deque>
 #include <iostream>
 #include <set>
+#include <thread>
 
 #include <openssl/ssl.h>
 
 #include "media/Ffmpeg.h"
 #include "net/Socket.h"
+#include "relay/Dash.h"
 #include "relay/Http.h"
 #include "relay/Packager.h"
 #include "relay/Settings.h"
 #include "security/KeyRing.h"
 #include "security/MediaSigning.h"
 #include "security/Srtp.h"
+#include "webrtc/Peer.h"
 
 using namespace relay;
 
@@ -212,6 +216,177 @@ static void urls() {
 // ---------------------------------------------------------------- TLS
 
 // The server replaces the traffic keys of a connection that is in use.
+// ---------------------------------------------------------------- DASH of other servers
+
+static void dash() {
+  CHECK(isoDuration("PT1H2M3.5S") == 3723.5);
+  CHECK(isoDuration("P1DT1S") == 86401);
+  CHECK(!isoDuration("1S") && !isoDuration("PT5") && !isoDuration("PTxS"));
+  CHECK(isoDate("1970-01-02T00:00:01.5Z") == 86401500);
+  CHECK(isoDate("2026-12-30T02:00:00+02:00") == isoDate("2026-12-30T00:00:00Z"));
+  CHECK(httpDate("Wed, 30 Dec 2026 01:02:03 GMT") == isoDate("2026-12-30T01:02:03Z"));
+  CHECK(!isoDate("yesterday") && !httpDate("yesterday"));
+
+  std::string err;
+  const std::string base = "http://camera/live/a.mpd?x=1";
+  const int64_t start = *isoDate("2026-01-01T00:00:00Z");
+  const auto wrap = [](const std::string& attributes, const std::string& body) { return "<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" " + attributes + ">" + body + "</MPD>"; };
+  const std::string live = "type=\"dynamic\" availabilityStartTime=\"2026-01-01T00:00:00Z\" minimumUpdatePeriod=\"PT2S\"";
+
+  // Numbers and a fixed length. 100.5 s after the start, segments of 2 s: 0 to 49 are complete.
+  auto m = parseDash(wrap(live, "<Period start=\"PT0S\"><AdaptationSet mimeType=\"video/mp4\"><SegmentTemplate timescale=\"1000\" duration=\"2000\" startNumber=\"5\" "
+                                "initialization=\"$RepresentationID$/i.mp4\" media=\"$RepresentationID$/$Number%04d$-$Bandwidth$.m4s\"/>"
+                                "<Representation id=\"low\" bandwidth=\"100\"/><Representation id=\"high\" bandwidth=\"900\"/></AdaptationSet></Period>"), base, start + 100500, &err);
+  CHECK(m && m->live && m->updateSeconds == 2 && m->tracks.size() == 1);
+  if (m && m->tracks.size() == 1) {
+    const auto& t = m->tracks[0];
+    CHECK(t.video && t.format == "mov" && t.init == "http://camera/live/high/i.mp4" && t.segments.size() == 30);
+    CHECK(t.segments.back().url == "http://camera/live/high/0054-900.m4s" && t.segments.back().startUs == 98000000 && t.segments.back().durationUs == 2000000);
+  }
+  CHECK(!parseDash(wrap(live, "<Period/>"), base, start, &err) && !err.empty());
+
+  // Time line with repetitions, two periods with a time offset, address levels and encryption
+  m = parseDash(wrap(live, "<BaseURL>http://cdn/x/</BaseURL><Period start=\"PT0S\"><AdaptationSet contentType=\"audio\" mimeType=\"audio/webm\"><BaseURL>a/</BaseURL>"
+                           "<Representation id=\"1\"><SegmentTemplate timescale=\"10\" media=\"t$Time$$$.webm\"><SegmentTimeline><S t=\"0\" d=\"20\" r=\"1\"/><S d=\"10\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period>"
+                           "<Period start=\"PT5S\"><AdaptationSet contentType=\"video\" mimeType=\"video/mp4\"><ContentProtection cenc:default_KID=\"00112233-4455-6677-8899-AABBCCDDEEFF\" xmlns:cenc=\"urn:mpeg:cenc:2013\"/>"
+                           "<SegmentTemplate timescale=\"10\" presentationTimeOffset=\"1000\" media=\"/v$Number$\"><SegmentTimeline><S t=\"1000\" d=\"20\" r=\"-1\"/></SegmentTimeline></SegmentTemplate>"
+                           "<Representation id=\"2\"/></AdaptationSet></Period>"), base, start + 10100, &err);
+  CHECK(m && m->tracks.size() == 2);
+  if (m && m->tracks.size() == 2) {
+    const auto &a = m->tracks[0], &v = m->tracks[1];
+    CHECK(!a.video && a.format == "matroska" && a.segments.size() == 3 && a.segments[2].url == "http://cdn/x/a/t40$.webm" && a.segments[2].startUs == 4000000 && a.segments[2].durationUs == 1000000);
+    // From 5 s on: complete are 5-7 and 7-9, at 10.1 s.
+    CHECK(v.encrypted && v.kid == "00112233445566778899aabbccddeeff" && v.shiftUs == -95000000);
+    CHECK(v.segments.size() == 2 && v.segments[1].url == "http://cdn/v2" && v.segments[1].startUs == 7000000);
+  }
+
+  // Segment list of a recording
+  m = parseDash(wrap("type=\"static\" mediaPresentationDuration=\"PT3S\"", "<Period><AdaptationSet><Representation id=\"1\" mimeType=\"video/mp4\"><SegmentList timescale=\"1\" duration=\"2\"><Initialization sourceURL=\"i\"/>"
+                                                                       "<SegmentURL media=\"s1\"/><SegmentURL media=\"s2\"/></SegmentList></Representation></AdaptationSet></Period>"), base, 0, &err);
+  CHECK(m && !m->live && m->tracks.size() == 1 && m->tracks[0].segments.size() == 2 && m->tracks[0].segments[1].url == "http://camera/live/s2" && m->tracks[0].init == "http://camera/live/i");
+  // Damaged ones must neither crash nor use up the memory.
+  CHECK(!parseDash("<html/>", base, 0, &err) && !parseDash("<MPD", base, 0, &err));
+  m = parseDash(wrap("type=\"static\"", "<Period><AdaptationSet mimeType=\"video/mp4\"><SegmentTemplate media=\"$Number%999999999d$$\"><SegmentTimeline><S t=\"0\" d=\"1\" r=\"999999999999\"/></SegmentTimeline></SegmentTemplate>"
+                                      "<Representation id=\"1\"/></AdaptationSet></Period>"), base, 0, &err);
+  CHECK(m && m->tracks[0].segments.size() <= 20000);
+}
+
+// ---------------------------------------------------------------- WebRTC
+
+static void webrtcMessages() {
+  using namespace relay::webrtc;
+  // RFC 5769, 2.1 and 2.2
+  const std::string pwd = "VOkJxbRl1RmTxUk/WvJxBt";
+  std::string request = crypto::unhex(
+      "000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36"
+      "00060009" "6576746a3a68367659202020" "000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf");
+  CHECK(Stun::is(u8(request), request.size()) && Stun::authentic(u8(request), request.size(), pwd) && !Stun::authentic(u8(request), request.size(), "other"));
+  auto s = Stun::parse(u8(request), request.size());
+  CHECK(s && s->type == Stun::Request && s->attributes[Stun::Username] == "evtj:h6vY");
+  request[30] = static_cast<char>(request[30] ^ 1);
+  CHECK(!Stun::authentic(u8(request), request.size(), pwd));
+  const std::string response = crypto::unhex(
+      "0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643"
+      "000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96");
+  s = Stun::parse(u8(response), response.size());
+  CHECK(s && Stun::authentic(u8(response), response.size(), pwd) && s->attributes[Stun::XorMappedAddress] == Stun().xorAddress({"192.0.2.1", 32853}));
+  // What we write, including the check sum
+  Stun again;
+  again.type = Stun::Success;
+  again.id = s->id;
+  again.attributes = {{0x8022, "test vector"}, {Stun::XorMappedAddress, again.xorAddress({"192.0.2.1", 32853})}};
+  const auto own = again.write(pwd);
+  CHECK(Stun::parse(u8(own), own.size()) && Stun::authentic(u8(own), own.size(), pwd) && own.size() == response.size());
+  for (size_t n = 0; n < response.size(); ++n) {  // cut off
+    const std::string part = response.substr(0, n);
+    CHECK(!Stun::parse(u8(part), part.size()));
+    (void)Stun::authentic(u8(part), part.size(), pwd);
+  }
+
+  std::string err;
+  Sdp sdp;
+  sdp.ufrag = "abcd", sdp.pwd = "0123456789012345678901", sdp.fingerprint = "sha-256 AA:BB", sdp.setup = "actpass", sdp.lite = true;
+  sdp.candidates = {{"192.0.2.1", 8189}};
+  Media video{"video", "v0"};
+  video.codecs = receivable(true);
+  Media refused{"application", "2"};
+  refused.used = false, refused.protocol = "UDP/DTLS/SCTP", refused.other = "webrtc-datachannel";
+  sdp.media = {video, refused};
+  const auto back = Sdp::parse(sdp.write(), &err);
+  CHECK(back && back->lite && back->ufrag == "abcd" && back->fingerprint == sdp.fingerprint && back->candidates == sdp.candidates && back->media.size() == 2);
+  if (back && back->media.size() == 2) {
+    CHECK(back->media[0].codecs.size() == video.codecs.size() && back->media[0].codecs[0].parameter("profile-level-id") == "640032" && back->media[0].codecs[0].feedback.size() == 4);
+    CHECK(!back->media[1].used && back->media[1].other == "webrtc-datachannel");
+    CHECK(choose(back->media[0]) == &back->media[0].codecs[0]);
+  }
+  CHECK(!Sdp::parse("", &err) && !Sdp::parse("v=0\r\nm=video\r\n", &err) && !Sdp::parse("v=0\r\n", &err));
+}
+
+// Two ends in one process: DTLS in both roles, media, a lost packet, a wrong certificate.
+static void webrtcPeers(bool answererBegins, bool wrongCertificate) {
+  using namespace relay::webrtc;
+  std::unique_ptr<Peer> a, b;
+  std::deque<std::pair<bool, std::string>> wire;  // to b?, packet
+  bool lose = false;
+  std::vector<std::string> arrived;
+  const Address atA{"10.0.0.1", 1}, atB{"10.0.0.2", 2};
+  const auto to = [&](bool b) {
+    return [&, b](const Address&, const uint8_t* d, size_t n) {
+      if (!lose) wire.emplace_back(b, std::string(reinterpret_cast<const char*>(d), n));
+    };
+  };
+  a = std::make_unique<Peer>(to(true));
+  b = std::make_unique<Peer>(to(false), [&](const uint8_t* d, size_t n) { arrived.emplace_back(reinterpret_cast<const char*>(d), n); });
+  const auto describe = [&](Peer& p, const Address& at, const char* setup) {
+    Sdp s;
+    s.ufrag = p.ufrag(), s.pwd = p.pwd(), s.fingerprint = p.fingerprint(), s.setup = setup, s.candidates = {at};
+    return s;
+  };
+  auto offer = describe(*a, atA, answererBegins ? "actpass" : "active"), answer = describe(*b, atB, answererBegins ? "active" : "passive");
+  if (wrongCertificate) offer.fingerprint.back() = offer.fingerprint.back() == '0' ? '1' : '0';
+  Media video{"video", "0"};
+  video.codecs = {{96, "H264"}};
+  b->expect({video});
+  b->connect(offer, false);
+  a->connect(answer, true);
+  const auto run = [&](int ms) {
+    for (const int64_t end = util::steadyMs() + ms; util::steadyMs() < end;) {
+      a->tick(), b->tick();
+      for (int i = 0; i < 100 && !wire.empty(); ++i) {
+        const auto [forB, p] = wire.front();
+        wire.pop_front();
+        (forB ? *b : *a).receive(forB ? atA : atB, u8(p), p.size());
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  run(200);
+  if (wrongCertificate) {
+    CHECK(b->state() == Peer::State::Closed && b->error().find("certificate") != std::string::npos);
+    return;
+  }
+  CHECK(a->state() == Peer::State::Connected && b->state() == Peer::State::Connected);
+  for (uint16_t i = 0; i < 50; ++i) {
+    const auto p = rtpPacket(static_cast<uint16_t>(65520 + i), 77, "payload " + std::to_string(i));  // also across the overflow
+    lose = i == 20 || i == 21;
+    a->send(u8(p), p.size());
+    lose = false;
+  }
+  run(150);
+  std::set<std::string> media;
+  for (const auto& p : arrived) media.insert(p);
+  CHECK(media.size() == 50 && arrived.size() == 50);  // the lost ones were sent again, once
+  CHECK(a->status()["sent_again"] == 2);
+  // Somebody else on the network cannot put in anything.
+  const auto p = rtpPacket(100, 77, "foreign");
+  b->receive({"10.9.9.9", 9}, u8(p), p.size());
+  b->receive(atA, u8(p), p.size());
+  CHECK(arrived.size() == 50);
+  a->close("");
+  run(50);
+  CHECK(b->state() == Peer::State::Closed);
+}
+
 static void tlsKeyUpdate(const fs::path& dir) {
   Vault v(dir / "master.key");
   Identity id(v, dir / "tls.json", "test");
@@ -386,6 +561,11 @@ int main(int argc, char** argv) {
   identity(dir);
   settings(dir);
   urls();
+  dash();
+  webrtcMessages();
+  webrtcPeers(true, false);
+  webrtcPeers(false, false);
+  webrtcPeers(true, true);
   tlsKeyUpdate(dir);
   for (int i = 2; i < argc; ++i) signatures(dir, argv[i]);
   std::error_code ec;

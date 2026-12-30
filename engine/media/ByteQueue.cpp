@@ -68,8 +68,8 @@ void PacketQueue::push(const uint8_t* data, size_t len) {
 
 int PacketQueue::pop(uint8_t* out, int maxLen, int timeoutMs) {
   std::unique_lock<std::mutex> lk(mu_);
-  if (q_.empty()) cv_.wait_for(lk, std::chrono::milliseconds(timeoutMs));
-  if (q_.empty()) return 0;
+  if (q_.empty() && !closed_) cv_.wait_for(lk, std::chrono::milliseconds(timeoutMs));
+  if (q_.empty()) return closed_ ? -1 : 0;
   const std::string p = std::move(q_.front());
   q_.pop_front();
   const int n = std::min(maxLen, static_cast<int>(p.size()));
@@ -80,6 +80,15 @@ int PacketQueue::pop(uint8_t* out, int maxLen, int timeoutMs) {
 void PacketQueue::clear() {
   std::lock_guard<std::mutex> lk(mu_);
   q_.clear();
+  closed_ = false;
+}
+
+void PacketQueue::close() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    closed_ = true;
+  }
+  cv_.notify_all();
 }
 
 void PacketQueue::wake() { cv_.notify_all(); }

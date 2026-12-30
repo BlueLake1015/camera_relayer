@@ -1,5 +1,5 @@
 // Uses the Qt interface against a real relay with a live camera, like a person would:
-//   relay_ui_test <http address> <https address> <password> <folder for pictures>
+//   relay_ui_test <http address> <https address> <password> <folder for pictures> <user> <password of an ONVIF camera>
 //   relay_ui_test --first-start
 #include <QApplication>
 #include <QCheckBox>
@@ -21,6 +21,7 @@
 
 #include "Common.h"
 #include "Dialogs.h"
+#include "FindDialog.h"
 #include "MainWindow.h"
 #include "Theme.h"
 #include "VideoView.h"
@@ -99,7 +100,7 @@ int main(int argc, char** argv) {
     Theme::apply(app, Theme::Mode::Light);
     return firstStart();
   }
-  if (argc < 5) return 2;
+  if (argc < 7) return 2;
   QCoreApplication::setOrganizationName("camera-relayer-test");
   QCoreApplication::setApplicationName(QStringLiteral("ui-%1").arg(QCoreApplication::applicationPid()));
   vss::log::init(vss::log::Level::Warn);
@@ -136,9 +137,47 @@ int main(int argc, char** argv) {
   w.connectTo(http, password);
   if (!check(until([&] { return w.connected(); }), "signed in")) return 1;
 
-  // ---- add a camera with the dialog
+  // ---- search for a camera in the network
+  const QString user = argv[5], cameraPassword = argv[6];
   click(&w, "Add camera");
   CameraDialog* d = nullptr;
+  until([&] { return (d = w.findChild<CameraDialog*>()) != nullptr; });
+  if (!check(d != nullptr, "dialog for a camera")) return 1;
+  QTimer::singleShot(100, [&] {
+    auto* f = qobject_cast<FindDialog*>(QApplication::activeModalWidget());
+    if (!check(f != nullptr, "dialog to find cameras")) return;
+    auto* cameras = f->findChild<QTableWidget*>("foundCameras");
+    auto* streams = f->findChild<QTableWidget*>("foundStreams");
+    int row = -1;  // there may be more, of another test
+    check(until([&] {
+      for (int i = 0; i < cameras->rowCount(); ++i)
+        if (cameras->item(i, 0)->text() == "Yard Cam") row = i;
+      return row >= 0;
+    }), "an ONVIF camera is found");
+    cameras->selectRow(row);
+    f->findChild<QLineEdit*>("onvifUser")->setText(user);
+    f->findChild<QLineEdit*>("onvifPassword")->setText("wrong");
+    click(f, "Show streams");
+    check(until([&] { return shows(f, "refuses the user name or password"); }), "a wrong password of the camera is reported");
+    f->findChild<QLineEdit*>("onvifPassword")->setText(cameraPassword);
+    click(f, "Show streams");
+    check(until([&] { return streams->rowCount() == 1; }) && streams->item(0, 1)->text() == "H.265", "its streams are shown");
+    QTest::qWait(100);
+    f->grab().save(pictures.filePath("2-find.png"));
+    click(f, "Use this stream");
+    if (f->isVisible()) f->reject();
+  });
+  click(d, "Find cameras …");
+  const auto address = d->findChild<QLineEdit*>("url")->text();
+  check(address.startsWith("rtsp://" + user + ":") && address.endsWith("/live/found") && d->findChild<QLineEdit*>("name")->text() == "Yard Cam" && d->id() == "yard-cam", "address and name are filled in: " + d->id());
+  QTest::qWait(100);
+  d->grab().save(pictures.filePath("2-found.png"));
+  d->reject();
+  until([&] { return w.findChild<CameraDialog*>() == nullptr; });
+
+  // ---- add a camera with the dialog
+  click(&w, "Add camera");
+  d = nullptr;
   until([&] { return (d = w.findChild<CameraDialog*>()) != nullptr; });
   if (!check(d != nullptr, "dialog for a camera")) return 1;
   auto* id = d->findChild<QLineEdit*>("id");
@@ -198,6 +237,12 @@ int main(int argc, char** argv) {
       if (e->text().startsWith("rtsps://") && e->text().contains(tokens->item(0, 2)->text())) return true;
     return false;
   }), "addresses with the token");
+  check(until([&] {
+    for (auto* e : w.cameraPage()->findChildren<QLineEdit*>())
+      if (e->text().contains("/watch.html#camera=gate&token=" + tokens->item(0, 2)->text())) return true;
+    return false;
+  }), "address for a browser");
+  picture("5-addresses");
 
   // ---- settings
   w.open("settings");

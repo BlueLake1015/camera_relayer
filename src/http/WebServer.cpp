@@ -5,6 +5,8 @@
 
 #include <stdexcept>
 
+#include "relay/Onvif.h"
+
 namespace relay {
 namespace {
 
@@ -228,6 +230,30 @@ void WebServer::media(const Req& req, Res& res, const std::string& protocol, boo
   res.set_content_provider(data->size(), f->type, [data](size_t at, size_t n, httplib::DataSink& sink) { return sink.write(data->data() + at, n); });
 }
 
+// ---------------------------------------------------------------- WebRTC
+
+// WHEP (play) and WHIP (publish): the offer comes in, the answer goes out.
+void WebServer::webrtc(const Req& req, Res& res, bool publish) {
+  const std::string id = req.matches[1];
+  res.set_header("Access-Control-Allow-Origin", "*");
+  res.set_header("Access-Control-Expose-Headers", "Location, Relay-Renew");
+  if (util::toLower(req.get_header_value("Content-Type")).rfind("application/sdp", 0) != 0) return fail(res, 415, "expected application/sdp");
+  auto host = req.get_header_value("Host");
+  host = host.substr(0, host.rfind(':'));
+  std::string secret = bearer(req);
+  if (publish && secret.empty()) secret = req.get_param_value("key");
+  const std::vector<std::string> hosts = {host, req.local_addr};
+  const auto a = publish ? relay_.webrtcPublish(id, req.body, secret, req.remote_addr, hosts) : relay_.webrtcPlay(id, req.body, secret, signedIn(req), req.remote_addr, hosts);
+  if (a.status != 201) return fail(res, a.status, a.text);
+  res.status = 201;
+  res.set_header("Cache-Control", "no-store");
+  res.set_header("Location", (publish ? "/whip/" : "/whep/") + id + "/" + a.session);
+  // When a player should connect again to get new keys, in seconds.
+  if (const auto keys = publish ? nullptr : relay_.keys(id))
+    if (const auto next = keys->next(); next && next->fromMs > util::nowMs()) res.set_header("Relay-Renew", std::to_string((next->fromMs - util::nowMs()) / 1000 + 1));
+  res.set_content(a.text, "application/sdp");
+}
+
 // ---------------------------------------------------------------- routes
 
 void WebServer::routes(httplib::Server& s, bool tls) {
@@ -247,8 +273,9 @@ void WebServer::routes(httplib::Server& s, bool tls) {
   if (!tls)
     s.set_pre_routing_handler([this](const Req& req, Res& res) {
       if (loopback(req.remote_addr)) return httplib::Server::HandlerResponse::Unhandled;
-      if (req.path == "/root.pem" || req.path == "/api/time") return httplib::Server::HandlerResponse::Unhandled;
-      if (req.path.rfind("/hls/", 0) == 0 || req.path.rfind("/dash/", 0) == 0) {
+      // Cameras that send over WebRTC may not know HTTPS, like with RTMP.
+      if (req.path == "/root.pem" || req.path == "/api/time" || req.path.rfind("/whip/", 0) == 0) return httplib::Server::HandlerResponse::Unhandled;
+      if (req.path.rfind("/hls/", 0) == 0 || req.path.rfind("/dash/", 0) == 0 || req.path.rfind("/whep/", 0) == 0) {
         const auto parts = util::split(req.path, '/');
         const auto c = parts.size() > 1 ? relay_.settings().camera(parts[1]) : std::nullopt;
         if (c && !c->encrypt) return httplib::Server::HandlerResponse::Unhandled;
@@ -273,6 +300,25 @@ void WebServer::routes(httplib::Server& s, bool tls) {
     r.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     r.status = 204;
   });
+  for (const bool publish : {false, true}) {
+    const std::string path = publish ? R"(/whip/([\w-]+))" : R"(/whep/([\w-]+))";
+    s.Post(path, [this, publish](const Req& q, Res& r) { webrtc(q, r, publish); });
+    s.Delete(path + R"(/([\w-]+))", [this](const Req& q, Res& r) {
+      r.set_header("Access-Control-Allow-Origin", "*");
+      r.status = relay_.webrtcEnd(q.matches[2]) ? 200 : 404;
+    });
+    // Later candidates are not needed: the relay sees where the packets come from.
+    s.Patch(path + R"(/([\w-]+))", [](const Req&, Res& r) {
+      r.set_header("Access-Control-Allow-Origin", "*");
+      r.status = 204;
+    });
+    s.Options(publish ? R"(/whip/.*)" : R"(/whep/.*)", [](const Req&, Res& r) {
+      r.set_header("Access-Control-Allow-Origin", "*");
+      r.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match");
+      r.set_header("Access-Control-Allow-Methods", "POST, PATCH, DELETE, OPTIONS");
+      r.status = 204;
+    });
+  }
   s.Get(R"(/api/pull/([\w-]+))", [this](const Req& q, Res& r) {
     const std::string id = q.matches[1];
     if (!signedIn(q) && !relay_.settings().authorize(bearer(q), id)) return fail(r, 403, "invalid access token");
@@ -349,6 +395,15 @@ void WebServer::routes(httplib::Server& s, bool tls) {
   s.Post(R"(/api/cameras/([\w-]+)/preview)", on([this](const Req& q, Res& r) {
     body(q);
     reply(r, {{"token", relay_.previewToken(q.matches[1])}});
+  }));
+  // ONVIF: cameras in the network, and the streams of one of them.
+  s.Post("/api/onvif/find", on([this](const Req& q, Res& r) {
+    body(q);
+    reply(r, relay_.findCameras());
+  }));
+  s.Post("/api/onvif/streams", on([](const Req& q, Res& r) {
+    const auto j = body(q);
+    reply(r, onvif::probe(j.value("device", ""), j.value("user", ""), j.value("password", ""), j.value("verify_tls", true)));
   }));
   for (const bool restart : {true, false})
     s.Post(restart ? "/api/restart" : "/api/stop", on([this, restart](const Req& q, Res& r) {

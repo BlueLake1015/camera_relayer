@@ -123,6 +123,7 @@ class UdpSocket {
   // bytes, 0 timeout, -1 error
   int recvFrom(void* buf, size_t len, std::string* ip, int* port, int timeoutMs);
   bool setBroadcast(bool on);  // allow sending to broadcast addresses
+  bool setMulticastInterface(const std::string& ip);  // local address from which multicast is sent
   void close();
   bool valid() const { return fd_ != kInvalidSocket; }
 

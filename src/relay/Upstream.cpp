@@ -4,7 +4,7 @@
 #include <cstring>
 #include <stdexcept>
 
-#include "core/Xml.h"
+#include "relay/Dash.h"
 #include "relay/Packager.h"
 
 namespace relay {
@@ -16,13 +16,13 @@ using vss::ingest::SourceConfig;
 static constexpr AVRational kUs{1, 1000000};
 
 Upstream::Upstream(vss::hub::StreamHub& hub, std::string stream, UpstreamConfig config)
-    : hub_(hub), stream_(std::move(stream)), config_(std::move(config)), media_(config_.verifyTls), service_(config_.verifyTls) {}
+    : hub_(hub), stream_(std::move(stream)), config_(std::move(config)), media_(config_.verifyTls, config_.direct), service_(config_.verifyTls) {}
 
 Upstream::~Upstream() { stop(); }
 
 void Upstream::start() {
   if (config_.protocol == "hls" || config_.protocol == "dash") {
-    out_ = hub_.acquire(stream_, {config_.protocol, config_.url, config_.camera, json::object()}, true);
+    out_ = hub_.acquire(stream_, {config_.protocol, "", config_.camera, json::object()}, true);
     thread_ = std::thread([this] { segmentLoop(); });
     return;
   }
@@ -235,7 +235,10 @@ void Upstream::hls() {
         mapUrl = e.map;
       }
       part.data = init + part.data;
-      play({part}, e.map.empty() ? "mpegts" : "mov");
+      const auto info = std::make_shared<StreamInfo>();
+      auto packets = demux(part, e.map.empty() ? "mpegts" : "mov", true, true, *info);
+      announce(info);
+      play(std::move(packets));
       next = e.number + 1;
       progress = util::steadyMs();
     }
@@ -246,12 +249,14 @@ void Upstream::hls() {
 
 void Upstream::dash() {
   json info;
-  if (auto err = fetch(&info); !err.empty()) throw std::runtime_error(err);
-  const std::string url = resolveUrl(config_.url + "/", "dash/" + config_.camera + "/manifest.mpd") + "?token=" + config_.token;
+  std::string url = config_.url;
+  if (!config_.direct) {
+    if (auto err = fetch(&info); !err.empty()) throw std::runtime_error(err);
+    url = resolveUrl(config_.url + "/", "dash/" + config_.camera + "/manifest.mpd") + "?token=" + config_.token;
+  }
   std::map<std::string, std::string> keys, inits;
-  uint64_t next = 0;
-  int64_t progress = util::steadyMs();
   const auto keyFor = [&](const std::string& kid) {
+    if (config_.direct) throw std::runtime_error("the stream is encrypted, and its server does not give the key to this relay");
     for (int attempt = 0; !keys.count(kid); ++attempt) {
       if (attempt == 3) throw std::runtime_error("no key for a segment");
       if (attempt && !pause(500)) break;
@@ -262,51 +267,113 @@ void Upstream::dash() {
     }
     return keys[kid];
   };
+
+  struct Kind {  // audio, video
+    bool present = false, known = false;
+    int64_t nextUs = INT64_MIN;  // end of the last segment
+    int64_t shiftUs = 0;         // of the last segment
+  } kinds[2];
+  auto tracks = std::make_shared<StreamInfo>();
+  std::vector<PacketPtr> waiting;  // until the other track has got as far
+  int64_t progress = util::steadyMs();
   while (!stop_) {
-    const auto mpd = vss::xml::parse(bytes(url));
-    if (!mpd) throw std::runtime_error("damaged DASH manifest");
-    struct Entry {
-      uint64_t number;
-      std::string init, url, kid;
-      bool video;
+    const auto reply = media_.get(url);
+    if (!reply.ok()) throw std::runtime_error("cannot load the DASH manifest: " + reply.error);
+    std::string err;
+    const auto mpd = parseDash(reply.body, reply.url, httpDate(reply.date).value_or(util::nowMs()), &err);
+    if (!mpd) throw std::runtime_error(err);
+
+    struct Next {
+      const DashTrack* track;
+      const DashSegment* segment;
     };
-    std::map<uint64_t, std::vector<Entry>> list;
-    const uint64_t before = next;
-    for (const auto* set : mpd->findAll("AdaptationSet")) {
-      const auto* tmpl = set->find("SegmentTemplate");
-      const auto* rep = set->find("Representation");
-      if (!tmpl || !rep) continue;
-      std::string kid;
-      for (const auto* cp : set->findAll("ContentProtection"))
-        if (auto k = cp->attr("default_KID"); !k.empty()) kid = util::replaceAll(k, "-", "");
-      const auto fill = [&](std::string t, const std::string& n) {
-        return resolveUrl(url, util::replaceAll(util::replaceAll(std::move(t), "$RepresentationID$", rep->attr("id")), "$Number$", n));
-      };
-      uint64_t n = std::strtoull(tmpl->attr("startNumber").c_str(), nullptr, 10);
-      for (size_t i = tmpl->findAll("S").size(); i--; ++n)
-        list[n].push_back({n, fill(tmpl->attr("initialization"), ""), fill(tmpl->attr("media"), std::to_string(n)), kid, set->attr("contentType") == "video"});
-    }
-    if (!list.empty() && (!next || list.rbegin()->first + 1 < next || list.begin()->first > next))
-      next = std::max(list.begin()->first, list.rbegin()->first - std::min<uint64_t>(1, list.rbegin()->first));
-    for (auto& [n, entries] : list) {
-      if (stop_ || n < next) continue;
-      std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) { return a.video > b.video; });
-      std::vector<Part> parts;
-      for (const auto& e : entries) {
-        if (!inits.count(e.init)) {
-          if (inits.size() > 20) inits.clear();
-          inits[e.init] = bytes(e.init);
-        }
-        Part p{inits[e.init] + bytes(e.url)};
-        if (!e.kid.empty()) p.options["decryption_key"] = keyFor(e.kid);
-        parts.push_back(std::move(p));
+    std::vector<Next> list;
+    int64_t newest[2] = {INT64_MIN, INT64_MIN}, oldest = INT64_MAX;
+    for (auto& k : kinds) k.present = false;
+    for (const auto& t : mpd->tracks) {
+      kinds[t.video].present |= !t.segments.empty();
+      for (const auto& s : t.segments) {
+        list.push_back({&t, &s});
+        newest[t.video] = std::max(newest[t.video], s.startUs);
+        oldest = std::min(oldest, s.startUs);
       }
-      play(parts, "mov");
-      next = n + 1;
-      progress = util::steadyMs();
     }
+    const int lead = kinds[1].present;  // the track that everything follows
+    const auto late = [&](const Next& n) { return n.segment->startUs + n.segment->durationUs / 2 < kinds[n.track->video].nextUs; };
+    // Start one segment behind the live picture. Do the same if we have fallen behind the
+    // oldest segment, or the server began again with its time line.
+    bool begin = kinds[lead].nextUs == INT64_MIN;
+    if (!begin && !list.empty()) begin = kinds[lead].nextUs < oldest - 1000000 || kinds[lead].nextUs > newest[lead] + 30000000;
+    if (begin && !list.empty()) {
+      int64_t from = INT64_MIN;
+      if (mpd->live)
+        for (const auto& n : list)
+          if (n.track->video == (lead == 1) && n.segment->startUs < newest[lead]) from = std::max(from, n.segment->startUs);
+      for (auto& k : kinds) k.nextUs = from;
+      waiting.clear();
+    }
+    std::erase_if(list, late);
+    std::stable_sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.segment->startUs < b.segment->startUs; });
+
+    bool any = false;
+    for (const auto& n : list) {
+      if (stop_) return;
+      const DashTrack& t = *n.track;
+      auto& kind = kinds[t.video];
+      if (late(n)) continue;
+      const std::string key = t.encrypted ? keyFor(t.kid) : "";
+      if (!t.init.empty() && !inits.count(t.init)) {
+        if (inits.size() > 20) inits.clear();
+        inits[t.init] = bytes(t.init);
+      }
+      const auto file = media_.get(n.segment->url);
+      if (!file.ok()) {
+        // At the live edge the clocks may differ a little. Older ones do not come any more.
+        if (file.status != 404 && file.status != 0 && file.status < 500) throw std::runtime_error("cannot load a segment: " + file.error);
+        if (n.segment->startUs + 2 * n.segment->durationUs > newest[t.video]) break;
+        kind.nextUs = n.segment->startUs + n.segment->durationUs;
+        continue;
+      }
+      Part part{(t.init.empty() ? "" : inits[t.init]) + file.body};
+      if (!key.empty()) part.options["decryption_key"] = key;
+      auto packets = demux(part, t.format, t.video, !t.video || !kinds[0].present, *tracks);
+      // Time stamps are on the time line of the presentation if server and manifest agree. The
+      // start of a period is rounded there: do not make a gap out of it.
+      int64_t shift = t.shiftUs;
+      if (kind.known && std::llabs(shift - kind.shiftUs) < 2000) shift = kind.shiftUs;
+      if (!packets.empty())
+        if (const int64_t off = packets.front()->dtsUs() + shift - n.segment->startUs; std::llabs(off) > 1000000) shift -= off;
+      kind.known = true;
+      kind.shiftUs = shift;
+      kind.nextUs = n.segment->startUs + n.segment->durationUs;
+      for (const auto& p : packets) {
+        auto q = Packet::make(p->av(), p->track(), p->timeBase(), p->type());
+        const int64_t s = av_rescale_q(shift, kUs, q->timeBase());
+        q->mutableAv()->pts += s;
+        q->mutableAv()->dts += s;
+        waiting.push_back(std::move(q));
+      }
+      any = true;
+      progress = util::steadyMs();
+      // Everything before the point that all tracks have reached can go.
+      if ((kinds[0].present && !kinds[0].known) || (kinds[1].present && !kinds[1].known)) {
+        if (waiting.size() < 5000) continue;
+      }
+      announce(std::make_shared<StreamInfo>(*tracks));
+      int64_t until = INT64_MAX;
+      for (const auto& k : kinds)
+        if (k.present && k.known) until = std::min(until, k.nextUs);
+      std::vector<PacketPtr> ready;
+      std::erase_if(waiting, [&](const PacketPtr& p) {
+        if (p->dtsUs() >= until && waiting.size() < 5000) return false;
+        ready.push_back(p);
+        return true;
+      });
+      play(std::move(ready));
+    }
+    if (!mpd->live && !any) throw std::runtime_error("end of the recording");
     if (util::steadyMs() - progress > 20000) throw std::runtime_error("no new segments for 20 s");
-    if (next == before) pause(200);  // nothing new yet
+    if (!any) pause(200);  // nothing new yet
   }
 }
 
@@ -332,65 +399,73 @@ struct Memory {
 };
 }  // namespace
 
-// Segments start with a keyframe and carry the clock of the other relay, so each one can be read
-// on its own. Tracks of all parts are merged and passed on at the speed of that clock.
-void Upstream::play(const std::vector<Part>& parts, const char* format) {
-  auto info = std::make_shared<StreamInfo>();
+// Segments start with a keyframe and carry the clock of the server, so each one can be read on
+// its own.
+std::vector<PacketPtr> Upstream::demux(const Part& part, const std::string& format, bool video, bool audio, StreamInfo& info) {
   std::vector<PacketPtr> packets;
-  std::string error;
-  for (const auto& part : parts) {
-    Memory mem{&part.data};
-    AVFormatContext* ic = avformat_alloc_context();
-    AVIOContext* io = avio_alloc_context(static_cast<uint8_t*>(av_malloc(65536)), 65536, 0, &mem, &Memory::read, nullptr, &Memory::seek);
-    ic->pb = io;
-    ic->flags |= AVFMT_FLAG_CUSTOM_IO;
-    Dict options(part.options);
-    int rc = avformat_open_input(&ic, "", av_find_input_format(format), options.ptr());
-    if (rc >= 0) rc = avformat_find_stream_info(ic, nullptr);
-    if (rc >= 0) {
-      std::vector<int> map(ic->nb_streams, -1);
-      for (auto type : {AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO})
-        if (const int i = av_find_best_stream(ic, type, -1, -1, nullptr, 0); i >= 0) {
-          map[i] = static_cast<int>(info->tracks.size());
-          info->tracks.push_back(Track::fromAVStream(ic->streams[i], map[i]));
-        }
-      const bool ts = std::strcmp(format, "mpegts") == 0;
-      bool first = true;
-      AVPacket* pkt = av_packet_alloc();
-      while (av_read_frame(ic, pkt) >= 0) {
-        const int t = static_cast<size_t>(pkt->stream_index) < map.size() ? map[pkt->stream_index] : -1;
-        if (t >= 0 && pkt->dts != AV_NOPTS_VALUE && pkt->pts != AV_NOPTS_VALUE) {
-          if (ts) {  // 33 bit clock: starts again after 26 hours
-            if (first && lastTs_ != AV_NOPTS_VALUE && pkt->dts + wrap_ < lastTs_ - (1LL << 32)) wrap_ += 1LL << 33;
-            first = false;
-            pkt->dts += wrap_;
-            pkt->pts += wrap_;
-            lastTs_ = std::max(lastTs_, pkt->dts);
-          }
-          packets.push_back(Packet::make(pkt, t, info->tracks[t].timeBase, info->tracks[t].type));
-        }
-        av_packet_unref(pkt);
-      }
-      av_packet_free(&pkt);
-    } else {
-      error = "cannot read a segment: " + averr(rc);
+  Memory mem{&part.data};
+  AVFormatContext* ic = avformat_alloc_context();
+  AVIOContext* io = avio_alloc_context(static_cast<uint8_t*>(av_malloc(65536)), 65536, 0, &mem, &Memory::read, nullptr, &Memory::seek);
+  ic->pb = io;
+  ic->flags |= AVFMT_FLAG_CUSTOM_IO;
+  Dict options(part.options);
+  int rc = avformat_open_input(&ic, "", av_find_input_format(format.c_str()), options.ptr());
+  if (rc >= 0) rc = avformat_find_stream_info(ic, nullptr);
+  if (rc >= 0) {
+    std::vector<int> map(ic->nb_streams, -1);
+    for (auto type : {AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO}) {
+      if (!(type == AVMEDIA_TYPE_VIDEO ? video : audio)) continue;
+      const int i = av_find_best_stream(ic, type, -1, -1, nullptr, 0);
+      if (i < 0) continue;
+      auto have = std::find_if(info.tracks.begin(), info.tracks.end(), [&](auto& t) { return t.type == type; });
+      map[i] = static_cast<int>(have - info.tracks.begin());
+      auto track = Track::fromAVStream(ic->streams[i], map[i]);
+      if (have == info.tracks.end()) info.tracks.push_back(std::move(track));
+      else *have = std::move(track);
     }
-    avformat_close_input(&ic);
-    av_freep(&io->buffer);
-    avio_context_free(&io);
+    const bool ts = format == "mpegts";
+    bool first = true;
+    AVPacket* pkt = av_packet_alloc();
+    while (av_read_frame(ic, pkt) >= 0) {
+      const int t = static_cast<size_t>(pkt->stream_index) < map.size() ? map[pkt->stream_index] : -1;
+      if (t >= 0 && pkt->dts != AV_NOPTS_VALUE && pkt->pts != AV_NOPTS_VALUE) {
+        if (ts) {  // 33 bit clock: starts again after 26 hours
+          if (first && lastTs_ != AV_NOPTS_VALUE && pkt->dts + wrap_ < lastTs_ - (1LL << 32)) wrap_ += 1LL << 33;
+          first = false;
+          pkt->dts += wrap_;
+          pkt->pts += wrap_;
+          lastTs_ = std::max(lastTs_, pkt->dts);
+        }
+        packets.push_back(Packet::make(pkt, t, info.tracks[t].timeBase, info.tracks[t].type));
+      }
+      av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
   }
-  if (packets.empty()) throw std::runtime_error(error.empty() ? "empty segment" : error);
+  avformat_close_input(&ic);
+  av_freep(&io->buffer);
+  avio_context_free(&io);
+  if (packets.empty()) throw std::runtime_error(rc < 0 ? "cannot read a segment: " + averr(rc) : "empty segment");
+  return packets;
+}
+
+void Upstream::announce(const std::shared_ptr<StreamInfo>& info) {
   if (!info_ || !info_->compatibleWith(*info)) {
     info_ = info;
     out_->start(info);
   }
   setState("running");
+}
+
+void Upstream::play(std::vector<PacketPtr> packets) {
   std::stable_sort(packets.begin(), packets.end(), [](auto& a, auto& b) { return a->dtsUs() < b->dtsUs(); });
   for (const auto& p : packets) {
     int64_t wait = anchorUs_ + p->dtsUs() - av_gettime_relative();
     if (!anchorUs_ || wait > 10000000 || wait < -10000000) {
       anchorUs_ = av_gettime_relative() + 500000 - p->dtsUs();  // half a second for uneven arrival
       wait = 0;
+    } else if (config_.direct && wait < -100000) {
+      anchorUs_ -= wait;  // segments of this server arrive less evenly: stay further behind
     }
     if (wait > 1000) pause(static_cast<int>(wait / 1000));
     if (stop_) return;

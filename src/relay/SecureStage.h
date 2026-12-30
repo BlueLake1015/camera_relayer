@@ -66,9 +66,11 @@ class SecureStage : public vss::hub::AsyncSink {
 
 class AudioStage : public vss::hub::AsyncSink {
  public:
-  explicit AudioStage(std::shared_ptr<vss::hub::Stream> out);
+  // For WebRTC, G.711 is passed on and everything else becomes Opus. For the others it is AAC.
+  explicit AudioStage(std::shared_ptr<vss::hub::Stream> out, bool webrtc = false);
   ~AudioStage() override;
   bool converting() const { return converting_; }
+  bool reordered() const { return reordered_; }  // the video has B-frames
 
  protected:
   void handleStart(const vss::media::StreamInfoPtr& info) override;
@@ -76,10 +78,13 @@ class AudioStage : public vss::hub::AsyncSink {
   void handleEnd() override;
 
  private:
+  bool fits(const AVCodecParameters& par) const;
   std::shared_ptr<vss::hub::Stream> out_;
-  std::unique_ptr<vss::transcode::AudioTranscoder> aac_;
+  const bool webrtc_;
+  std::unique_ptr<vss::transcode::AudioTranscoder> encoder_;
   int track_ = -1;
-  std::atomic<bool> converting_{false};
+  std::atomic<bool> converting_{false}, reordered_{false};
+  int64_t lastPts_ = INT64_MIN;
 };
 
 }  // namespace relay

@@ -1,5 +1,6 @@
 #pragma once
 // SRTP / SRTCP (RFC 3711) with AES_CM_128_HMAC_SHA1_80, the profile every implementation has.
+#include <bitset>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -49,7 +50,8 @@ class SrtpReceiver {
   struct Stream {
     std::string master;       // key that this SSRC is protected with
     uint64_t top = 0;         // highest packet index
-    uint64_t window = 0;      // replay protection: the 64 indexes up to `top`
+    // Replay protection: the indexes up to `top`. Wide enough for packets that are sent again.
+    std::bitset<2048> window;
     bool started = false;
     uint64_t rtcpTop = 0;
     int64_t searchedMs = 0;

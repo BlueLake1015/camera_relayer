@@ -1,9 +1,11 @@
-"""End-to-end tests: e2e.py <camera-relayer> <sdk> <chain|players|inputs|ui> [--keep]
+"""End-to-end tests: e2e.py <camera-relayer> <sdk> <chain|players|inputs|cameras|webrtc|ui> [--keep]
 
   chain    relay B takes the pictures of relay A over all six protocols, while A changes its
            encryption keys every 10 seconds and its signing key twice
   players  FFmpeg as a player that knows nothing about this program
   inputs   unencrypted sources in all protocols, access control, revocation, restart
+  webrtc   WHIP and WHEP with FFmpeg and between relays, also over a bad network
+  cameras  all other kinds of cameras: HTTP, UDP, multicast, tunnels, logins, foreign DASH, ONVIF
   ui       the Qt interface, used like by a person. Its pictures are kept with --keep
 
 The groups are independent and take less than a minute each; ctest runs them at the same time.
@@ -11,6 +13,8 @@ The groups are independent and take less than a minute each; ctest runs them at 
 import base64, json, os, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import cameras as simulated
 
 program, sdk, group = str(Path(sys.argv[1]).resolve()), Path(sys.argv[2]).resolve(), sys.argv[3]
 EXE = ".exe" if os.name == "nt" else ""
@@ -54,6 +58,10 @@ def tcp_ports(n):
     return ports
 
 
+def free_ports():
+    return dict(zip(["http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "webrtc"], tcp_ports(8)))
+
+
 def fragment_time(data):
     """Decode time of a fragmented MP4 segment: moof/traf/tfdt."""
     at, end = 0, len(data)
@@ -69,7 +77,8 @@ def fragment_time(data):
 
 def udp_block(n):
     """First of n consecutive UDP ports. Every group searches in its own range."""
-    for base in range(24000 + 2000 * ["chain", "players", "inputs", "ui"].index(group), 32000, n):
+    first = 24000 + 1300 * ["chain", "players", "inputs", "ui", "cameras", "webrtc"].index(group)
+    for base in range(first, first + 1300, n):
         block = []
         try:
             for i in range(n):
@@ -88,7 +97,7 @@ class Relay:
     def __init__(self, name, roots=""):
         self.name, self.dir = name, tmp / name
         self.dir.mkdir()
-        self.ports = dict(zip(["http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "srt"], tcp_ports(7)))
+        self.ports = free_ports()
         (self.dir / "settings.json").write_text(json.dumps({"server": {
             "name": name, "public_host": "localhost", "bind": "127.0.0.1", "ports": self.ports, "trusted_roots": roots, "log_level": "debug"}}))
         subprocess.run([program, "--set-password", "--data", str(self.dir)], input=b"test password\n", check=True, env=ENV, stdout=subprocess.DEVNULL)
@@ -169,13 +178,21 @@ def fails(p, seconds=20):
 
 
 def camera(url, video, audio, *output):
+    return ffmpeg(*picture(video, audio), *output, url)
+
+
+def picture(video, audio="aac"):
+    """FFmpeg options for a live test picture with a tone."""
     codec = {"h264": ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "25", "-b:v", "800k"],
              "h264b": ["-c:v", "libx264", "-preset", "veryfast", "-bf", "2", "-g", "25", "-b:v", "800k"],
              "h265": ["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error:keyint=25:min-keyint=25:bframes=0"],
              # RTP only transports JPEG with the standard Huffman tables.
-             "mjpeg": ["-c:v", "mjpeg", "-huffman", "default", "-q:v", "6", "-pix_fmt", "yuvj420p"]}[video]
-    sound = {"aac": ["-c:a", "aac", "-ar", "48000"], "alaw": ["-c:a", "pcm_alaw", "-ar", "8000", "-ac", "1"]}[audio]
-    return ffmpeg("-re", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25", "-re", "-f", "lavfi", "-i", "sine=440:r=48000", "-pix_fmt", "yuv420p", *codec, *sound, *output, url)
+             "mjpeg": ["-c:v", "mjpeg", "-huffman", "default", "-q:v", "6", "-pix_fmt", "yuvj420p"],
+             "mpeg4": ["-c:v", "mpeg4", "-g", "25", "-b:v", "800k"],
+             "av1": ["-c:v", "libsvtav1", "-preset", "12", "-g", "25", "-svtav1-params", "pred-struct=1"]}[video]
+    sound = {"aac": ["-c:a", "aac", "-ar", "48000"], "alaw": ["-c:a", "pcm_alaw", "-ar", "8000", "-ac", "1"], "opus": ["-c:a", "opus", "-strict", "-2", "-ar", "48000", "-ac", "2"], "": []}[audio]
+    tone = ["-re", "-f", "lavfi", "-i", "sine=440:r=48000"] if audio else []
+    return ["-re", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25", *tone, "-pix_fmt", "yuv420p", *codec, *sound]
 
 
 def rtmp_camera(relay, id, video="h264b", s=""):
@@ -442,6 +459,215 @@ def inputs():
     check(after["identity"]["signing"]["serial"] == before["identity"]["signing"]["serial"] and len(after["cameras"]) == 2, "keys and cameras survive a restart")
 
 
+# ---------------------------------------------------------------- all kinds of cameras
+def cameras():
+    a, b = Relay("a"), Relay("b")
+    plain = {"encrypt": False, "sign": "off", "require_token": False}
+    for id, video in {"h264": "h264", "h265": "h265", "av1": "av1"}.items():
+        a.add(id, push_input(id), plain)
+        rtmp_camera(a, id, video)
+    udp = udp_block(20)
+    out = lambda video, audio, *options: lambda: ffmpeg(*picture(video, audio), *options, "-")
+    web = simulated.http_camera({"mjpeg": ("multipart/x-mixed-replace; boundary=ffmpeg", out("mjpeg", "", "-f", "mpjpeg")),
+                                 "ts": ("video/mp2t", out("h265", "aac", "-f", "mpegts")), "flv": ("video/x-flv", out("h264", "aac", "-f", "flv"))})
+
+    def dash(name, video, *options, segment=1):
+        ffmpeg(*picture(video), "-f", "dash", "-method", "PUT", "-seg_duration", segment, *options, f"http://127.0.0.1:{web}/{name}/live.mpd")
+    dash("timeline", "h264", "-streaming", 0, "-use_timeline", 1)
+    dash("numbers", "h265", "-streaming", 0, "-use_timeline", 0)
+    dash("window", "h264", "-use_timeline", 1, "-window_size", 5, "-extra_window_size", 10, segment=2)
+    dash("list", "h264", "-streaming", 0, "-use_timeline", 0, "-use_template", 0)
+    ffmpeg(*picture("h265"), "-f", "hls", "-method", "PUT", "-hls_time", 1, "-hls_segment_type", "fmp4", "-hls_flags", "delete_segments", f"http://127.0.0.1:{web}/hls/live.m3u8")
+    camera(f"udp://127.0.0.1:{udp}?pkt_size=1316", "h265", "aac", "-f", "mpegts")
+    camera(f"udp://239.77.1.1:{udp + 2}?pkt_size=1316&localaddr=127.0.0.1&ttl=0", "h264", "aac", "-f", "mpegts")
+    camera(f"rtp://127.0.0.1:{udp + 4}", "mpeg4", "aac", "-f", "rtp_mpegts")
+    camera(f"rtp://127.0.0.1:{udp + 6}", "mjpeg", "", "-f", "rtp")
+    camera(f"srt://127.0.0.1:{udp + 8}?mode=listener&passphrase=0123456789abc&pbkeylen=32", "h265", "aac", "-f", "mpegts")
+    group, port = "239.77.1.2", udp + 12
+    described = f"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Camera\r\nc=IN IP4 {group}/1\r\nt=0 0\r\nm=video {port} RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\na=control:video\r\n"
+    # Lifetime 0: the packets do not leave this computer.
+    multicast = simulated.rtsp_multicast(described, group, port, lambda: camera(f"rtp://{group}:{port}?ttl=0", "h264", "", "-f", "rtp"))
+    a.wait(["h264", "h265", "av1"])
+
+    rtsp = f"127.0.0.1:{a.ports['rtsp']}/live"
+    login = f"{simulated.USER}:{simulated.PASSWORD.replace(':', '%3A')}@127.0.0.1"
+    digest = {n: simulated.rtsp_with_digest(n, a.ports["rtsp"]) for n in ("MD5", "SHA-256")}
+    urls = {
+        "rtsp-udp": (f"rtsp://{rtsp}/h264", "udp"),
+        "rtsp-http": (f"rtsp://127.0.0.1:{simulated.rtsp_over_http(a.ports['rtsp'])}/live/h265", "http"),
+        "rtsp-multicast": (f"rtsp://127.0.0.1:{multicast}/stream", "multicast"),
+        "rtsp-md5": (f"rtsp://{login}:{digest['MD5']}/live/h264", "tcp"),
+        "rtsp-sha256": (f"rtsp://{login}:{digest['SHA-256']}/live/h265", "tcp"),
+        "rtmp-h265": (f"rtmp://127.0.0.1:{a.ports['rtmp']}/live/h265", "tcp"),
+        "http-mjpeg": (f"http://127.0.0.1:{web}/live/mjpeg", "tcp"),
+        "http-mjpeg-md5": (f"http://{login}:{web}/live/mjpeg/md5", "tcp"),
+        "http-mjpeg-sha256": (f"http://{login}:{web}/live/mjpeg/sha256", "tcp"),
+        "http-ts": (f"http://127.0.0.1:{web}/live/ts", "tcp"),
+        "http-flv": (f"http://127.0.0.1:{web}/live/flv", "tcp"),
+        "hls": (f"http://127.0.0.1:{web}/hls/live.m3u8", "tcp"),
+        "dash-timeline": (f"http://127.0.0.1:{web}/timeline/live.mpd", "tcp"),
+        "dash-numbers": (f"http://127.0.0.1:{web}/numbers/live.mpd", "tcp"),
+        "dash-window": (f"http://127.0.0.1:{web}/window/live.mpd", "tcp"),
+        "dash-list": (f"http://127.0.0.1:{web}/list/live.mpd", "tcp"),
+        "dash-digest": (f"http://{login}:{web}/secret/md5/timeline/live.mpd", "tcp"),
+        "dash-basic": (f"http://{login}:{web}/secret/basic/numbers/live.mpd", "tcp"),
+        "udp": (f"udp://127.0.0.1:{udp}", "tcp"),
+        "udp-multicast": (f"udp://239.77.1.1:{udp + 2}?localaddr=127.0.0.1", "tcp"),
+        "rtp-mpegts": (f"rtp://127.0.0.1:{udp + 4}", "tcp"),
+        "srt-calls": (f"srt://127.0.0.1:{udp + 8}?mode=caller&passphrase=0123456789abc", "tcp"),
+        "srt-listens": (f"srt://127.0.0.1:{udp + 10}?mode=listener", "tcp"),
+    }
+    for id, (url, transport) in urls.items():
+        b.add(id, {"type": "pull", "url": url, "transport": transport}, {"encrypt": False})
+    b.add("rtp", {"type": "rtp", "sdp": f"v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\nm=video {udp + 6} RTP/AVP 26\n"}, {"encrypt": False})
+    time.sleep(0.5)
+    camera(f"srt://127.0.0.1:{udp + 10}?mode=caller", "h264", "aac", "-f", "mpegts")
+
+    # ---- ONVIF, while the others start
+    old = simulated.OnvifCamera("Old", f"rtsp://192.0.2.7:{digest['MD5']}/live/h264?a=1&amp;b=2", False, clock_offset=-7200)
+    new = simulated.OnvifCamera("New", f"rtsp://192.0.2.7:{digest['SHA-256']}/live/h265", True)
+    found = b.api("POST", "/api/onvif/find", {})
+    # The test of the interface may have one more at the same time.
+    check({f["url"]: (f["name"], f["location"]) for f in found}.items() >= {c.url: (c.name + " Cam", "Yard") for c in (old, new)}.items(), f"ONVIF cameras found: {[f['name'] for f in found]}")
+    ask = lambda c, password: b.request("POST", "/api/onvif/streams", {"device": c.url, "user": simulated.USER, "password": password})
+    status, answer, _ = ask(old, "wrong")
+    check(status == 400 and "password" in answer.decode(), f"wrong ONVIF password: {answer.decode()}")
+    for c, codec, count in ((old, "H.264", 2), (new, "H.265", 1)):
+        status, answer, _ = ask(c, simulated.PASSWORD)
+        j = json.loads(answer)
+        ok = status == 200 and len(j["profiles"]) == count and j["profiles"][0]["codec"] == codec and j["device"]["model"] == c.name
+        if check(ok, f"ONVIF streams of '{c.name}': {[(p['name'], p['codec'], p['width'], p['height'], p['fps']) for p in j.get('profiles', [])]} {j.get('error', '')}"):
+            urls["onvif-" + c.name.lower()] = None
+            b.add("onvif-" + c.name.lower(), {"type": "pull", "url": j["profiles"][0]["url"]}, {"encrypt": False})
+    status, answer, _ = b.request("POST", "/api/onvif/streams", {"device": f"127.0.0.1:{tcp_ports(1)[0]}"})
+    check(status == 400 and "does not answer" in answer.decode(), f"no camera there: {answer.decode()}")
+    b.wait([*urls, "rtp"], 20)
+    time.sleep(3)  # sources that have kept some seconds for us send them at once
+    mark = max(e["id"] for e in b.api("GET", "/api/status")["events"])
+    low = {}
+    for _ in range(6):  # steady: no gaps, and not faster than the camera
+        time.sleep(1.5)
+        for id, c in b.cameras().items():
+            if not 20 < c["fps"] < 30:
+                low.setdefault(id, []).append(c["fps"])
+    status = b.api("GET", "/api/status")
+    problems = [f"{e['camera']}: {e['text']}" for e in status["events"] if e["id"] > mark and e["level"] != "info"]
+    for c in status["cameras"]:
+        mine = [p for p in problems if p.startswith(c["id"] + ":")]
+        check(c["state"] == "live" and not mine and len(low.get(c["id"], [])) < 2 and c["signing"]["signatures"] > 5,
+              f"'{c['id']}' {c['state']} {[t['codec'] for t in c['tracks']]}{' converted' if c['converted'] else ''}, {c['fps']} fps, {c['signing']['signatures']} signatures {low.get(c['id'], '')} {mine}")
+
+
+# ---------------------------------------------------------------- WebRTC
+def webrtc():
+    a = Relay("a")
+    b = Relay("b", roots=a.root)
+    a.add("whip", push_input("whip"), {"encrypt": True, "rotate_seconds": 0})  # FFmpeg sends with WHIP
+    a.add("hall", push_input("hall"), {"encrypt": True, "rotate_seconds": 0})
+    a.add("door", push_input("door"), {"encrypt": True, "rotate_seconds": 0})
+    a.add("bframes", push_input("bframes"), {"encrypt": True})
+    b.add("pushed", push_input("pushed"), {"encrypt": False, "sign": "keep"})
+    a.add("gate", push_input("gate"), {"encrypt": True, "rotate_seconds": 0},
+          push=[{"id": "tob", "url": f"whips://:pushedkey@{HOST}:{b.ports['https']}/whip/pushed", "verify_tls": False}])
+    ffmpeg(*picture("h264", "opus"), "-authorization", "whipkey", "-f", "whip", f"http://127.0.0.1:{a.ports['http']}/whip/whip")
+    rtmp_camera(a, "gate", "h264")
+    rtsp_camera(a, "door", "h264")
+    rtmp_camera(a, "hall", "h265")
+    rtmp_camera(a, "bframes", "h264b")
+    a.wait(["whip", "gate", "door", "hall", "bframes"])
+    token = a.token()
+    bad = simulated.BadNetwork(a.ports["http"], loss=0.03, delay=0.02, jitter=0.008)
+    urls = {"whip": f"wheps://:{token}@{HOST}:{a.ports['https']}/whep/whip", "gate": f"wheps://{HOST}:{a.ports['https']}/whep/gate?token={token}",
+            "door": f"whep://:{token}@127.0.0.1:{a.ports['http']}/whep/door", "hall": f"wheps://:{token}@{HOST}:{a.ports['https']}/whep/hall",
+            "bad": f"whep://:{token}@127.0.0.1:{bad.port}/whep/gate"}
+    strict = {"encrypt": False, "sign": "keep", "verify": "require"}
+    for id, url in urls.items():
+        b.add("w-" + id, {"type": "pull", "url": url}, strict)
+    everything = ["pushed", *("w-" + i for i in urls)]
+    b.wait(everything)
+    time.sleep(2)
+    mark = max(e["id"] for e in b.api("GET", "/api/status")["events"])
+    before = {c: b.cameras()[c]["source_signature"] for c in everything}
+    recorded = {}
+
+    def record(id):  # what comes out of relay B again: is it complete?
+        file = tmp / f"{id}.mkv"
+        p = ffmpeg("-rtsp_transport", "tcp", "-i", f"rtsp://127.0.0.1:{b.ports['rtsp']}/live/{id}?token={other}", "-t", 8, "-c", "copy", file)
+        p.wait(timeout=25)
+        decoded = subprocess.run([FFMPEG, "-v", "error", "-i", str(file), "-map", "0:a", "-af", "volumedetect", "-f", "null", "-", "-map", "0:v", "-fps_mode", "passthrough", "-f", "framemd5", "-"], env=ENV, capture_output=True, text=True)
+        times = [int(l.split(",")[2]) for l in decoded.stdout.splitlines() if l and l[0] == "0"]
+        gaps = [y - x for x, y in zip(times, times[1:])]
+        damage = [l for l in decoded.stderr.splitlines() if "volumedetect" not in l]
+        level = subprocess.run([FFMPEG, "-v", "info", "-i", str(file), "-map", "0:a", "-af", "bandpass=f=440:w=60,volumedetect", "-f", "null", "-"], env=ENV, capture_output=True, text=True).stderr
+        volume = float(level.split("mean_volume: ")[1].split()[0]) if "mean_volume: " in level else -99
+        recorded[id] = len(times)
+        check(len(times) > 180 and max(gaps) < 90 and not damage, f"recording of '{id}': {len(times)} pictures, longest gap {max(gaps, default=0)} ms, damage: {damage[:2]}")
+        check(-30 < volume < -15, f"the tone of '{id}' is there: {volume} dB")  # 440 Hz sine of FFmpeg: -21 dB
+    other = b.token()
+
+    def refused():
+        def post(path, sdp, secret="", kind="application/sdp"):
+            request = urllib.request.Request(f"https://{HOST}:{a.ports['https']}{path}", sdp.encode(), {"Content-Type": kind, "Authorization": "Bearer " + secret}, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=10, context=a.tls) as r:
+                    return r.status, r.read().decode(), r.headers
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode(), e.headers
+        offer = simulated.browser_offer()
+        for path, sdp, secret, expected, text in (("/whep/gate", offer, "wrong", 403, "token"), ("/whep/none", offer, token, 404, "unknown"), ("/whep/gate", "hello", token, 400, "session"),
+                                                  ("/whep/gate", offer.replace("H264", "VP8"), token, 406, "cannot play"), ("/whep/hall", offer, token, 406, "H.265"),
+                                                  ("/whep/bframes", offer, token, 406, "B-frames"), ("/whip/whip", offer.replace("recvonly", "sendonly"), "wrong", 403, "key")):
+            status, answer, _ = post(path, sdp, secret)
+            check(status == expected and text in answer, f"{path} {expected}: {answer.strip()[:120]}")
+        check(post("/whep/gate", offer, token, "text/plain")[0] == 415, "only session descriptions")
+        status, answer, headers = post("/whep/gate", offer, token)
+        check(status == 201 and "a=ice-lite" in answer and "a=setup:active" in answer and f" {a.ports['webrtc']} typ host" in answer and "profile-level-id=42e01f" in answer, "offer of a browser accepted")
+        session = headers["Location"]
+        check(a.request("PATCH", session, cookie=False)[0] == 204 and a.request("DELETE", session, cookie=False)[0] == 200, "session changed and ended")
+        time.sleep(0.2)
+        check(a.request("DELETE", session, cookie=False)[0] == 404, "session is gone")
+
+    together(*[lambda id=id: record(id) for id in everything], refused)
+    status = b.api("GET", "/api/status")
+    problems = [f"{e['camera']}: {e['text']}" for e in status["events"] if e["id"] > mark and e["level"] != "info"]
+    for c in status["cameras"]:
+        sig, old = c["source_signature"], before[c["id"]]
+        check(c["state"] == "live" and 20 < c["fps"] < 30 and sig["state"] == "valid" and sig["valid"] > old["valid"] + 5 and sig["invalid"] == old["invalid"] and not [p for p in problems if p.startswith(c["id"] + ":")],
+              f"'{c['id']}' {c['state']} {[t['codec'] for t in c['tracks']]}, {c['fps']} fps, {sig['valid']} signatures valid, {sig['invalid']} changed, {sig['incomplete']} incomplete {problems}")
+    watching = {v["remote"]: v for v in a.api("GET", "/api/status")["viewers"] if v["protocol"] == "webrtc"}
+    check(len(watching) == 5 and all("SRTP" in v["cipher"] and v["bytes"] > 100000 for v in watching.values()), f"five receivers: {[(v['camera'], v['rtt_ms'], v['lost'], v['sent_again']) for v in watching.values()]}")
+    worst = max(watching.values(), key=lambda v: v["sent_again"])
+    check(bad.dropped > 20 and worst["sent_again"] > 10 and 30 < worst["rtt_ms"] < 90, f"bad network: {bad.dropped} of {bad.passed + bad.dropped} packets dropped, {worst['sent_again']} sent again, round trip {worst['rtt_ms']} ms")
+
+    # ---- keys: a connection survives one change, not two, and a revoked key ends it at once
+    mine = lambda: {v["id"] for v in a.api("GET", "/api/status")["viewers"] if v["protocol"] == "webrtc" and v["camera"] == "door"}
+    first = mine()
+    a.api("POST", "/api/cameras/door/keys", {})
+    time.sleep(1)
+    check(mine() == first and len(first) == 1, "the connection goes on after a key change")
+    a.api("POST", "/api/cameras/door/keys", {})
+    time.sleep(0.5)
+    check(not mine() & first, "after the second one its keys are too old")
+
+    def back(why):
+        end = time.time() + 12
+        while time.time() < end and not (mine() and b.cameras()["w-door"]["state"] == "live"):
+            time.sleep(0.2)
+        check(bool(mine()) and b.cameras()["w-door"]["state"] == "live", f"connected again {why}")
+    back("with new keys")
+    second = mine()
+    a.api("POST", "/api/cameras/door/keys", {"revoke": True})
+    time.sleep(0.5)
+    check(not mine() & second, "revoking the key disconnects WebRTC receivers")
+    back("after the key was revoked")
+    logs = "".join((tmp / f"{n}.log").read_text(errors="replace") for n in "ab")
+    check(token not in logs and "whipkey" not in logs and "pushedkey" not in logs, "no secrets in the logs")
+    for r in (a, b):  # with connections in both directions
+        r.process.terminate()
+        code = r.process.wait(timeout=20)
+        check(code == 0 or os.name == "nt", f"relay {r.name} stops cleanly ({code})")
+
+
 # ---------------------------------------------------------------- Qt interface
 def ui():
     a = Relay("a")
@@ -449,10 +675,11 @@ def ui():
     env = dict(ENV) if os.environ.get("DISPLAY") or os.name == "nt" else dict(ENV, QT_QPA_PLATFORM="offscreen")
     fresh = tmp / "fresh"
     fresh.mkdir()
-    (fresh / "settings.json").write_text(json.dumps({"server": {"name": "fresh", "bind": "127.0.0.1", "ports": dict(zip(["http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "srt"], tcp_ports(7)))}}))
+    (fresh / "settings.json").write_text(json.dumps({"server": {"name": "fresh", "bind": "127.0.0.1", "ports": free_ports()}}))
     first = subprocess.Popen([test, "--first-start"], env=dict(env, CAMERA_RELAYER_DATA=str(fresh)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     processes.append(first)
-    p = subprocess.Popen([test, f"http://127.0.0.1:{a.ports['http']}", f"https://{HOST}:{a.ports['https']}", "test password", str(tmp)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    simulated.OnvifCamera("Yard", "rtsp://192.0.2.7/live/found", True)
+    p = subprocess.Popen([test, f"http://127.0.0.1:{a.ports['http']}", f"https://{HOST}:{a.ports['https']}", "test password", str(tmp), simulated.USER, simulated.PASSWORD], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     processes.append(p)
     for line in p.stdout:
         line = line.rstrip() + "\n"
@@ -480,7 +707,7 @@ def ui():
 
 started = time.time()
 try:
-    {"chain": chain, "players": players, "inputs": inputs, "ui": ui}[group]()
+    {"chain": chain, "players": players, "inputs": inputs, "cameras": cameras, "webrtc": webrtc, "ui": ui}[group]()
 except Exception as e:
     import traceback
     traceback.print_exc()

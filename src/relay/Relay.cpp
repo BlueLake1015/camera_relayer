@@ -8,6 +8,7 @@
 #include "Paths.h"
 #include "core/TlsTrust.h"
 #include "media/Ffmpeg.h"
+#include "relay/Onvif.h"
 
 namespace relay {
 
@@ -22,13 +23,14 @@ struct Relay::Runtime {
   Camera config;
   std::string stream;  // live/<id>
   std::shared_ptr<KeyRing> keys;
-  std::shared_ptr<vss::hub::Stream> out, web;
+  std::shared_ptr<vss::hub::Stream> out, web, rtc;  // audio: original, AAC, for WebRTC
   std::shared_ptr<SecureStage> secure;
-  std::shared_ptr<AudioStage> audio;
+  std::shared_ptr<AudioStage> audio, rtcAudio;
   std::shared_ptr<Packager> packager;
   std::vector<std::shared_ptr<PushOutput>> pushes;
   std::unique_ptr<vss::ingest::FFmpegSource> source;
   std::unique_ptr<Upstream> upstream;
+  std::unique_ptr<webrtc::WhepSource> whep;
 
   // Used by the monitoring thread, history also by readers (statMu_).
   std::deque<Sample> history;
@@ -79,7 +81,7 @@ void Relay::writeTrust() {
   const auto file = data_ / "trusted-roots.pem";
   util::writeFile(file, system + "\n" + settings_.server().trustedRoots + "\n" + identity_.rootPem());
   vss::tls::configureTrustStore(file.string(), {});
-  HttpGet::setTrustFile(file.string());
+  HttpClient::setTrustFile(file.string());
 }
 
 ServerCert Relay::serverCert() const {
@@ -134,6 +136,11 @@ void Relay::startServers() {
   run(rtmp_, "rtmp");
   run(rtmps_, "rtmps");
   run(srt_, "srt");
+  if (const int p = s.ports.at("webrtc")) {
+    webrtc_ = std::make_shared<webrtc::Server>(hub_, s.bind, p);
+    run(webrtc_, "webrtc");
+    if (errors.contains("webrtc")) webrtc_.reset();
+  }
   serverErrors_ = errors;
   for (const auto& [name, text] : errors.items()) event("error", "", name + ": " + text.get<std::string>());
 }
@@ -142,10 +149,12 @@ void Relay::stopServers() {
   std::unique_ptr<vss::rtsp::RtspServer> a, b;
   std::unique_ptr<vss::rtmp::RtmpServer> c, d;
   std::unique_ptr<vss::srt::SrtServer> e;
+  std::shared_ptr<webrtc::Server> f;
   {
     std::lock_guard lock(mu_);
-    a.swap(rtsp_), b.swap(rtsps_), c.swap(rtmp_), d.swap(rtmps_), e.swap(srt_);
+    a.swap(rtsp_), b.swap(rtsps_), c.swap(rtmp_), d.swap(rtmps_), e.swap(srt_), f.swap(webrtc_);
   }  // they stop without the lock: their threads may be asking for authorization
+  if (f) f->stop();
 }
 
 // ---------------------------------------------------------------- cameras
@@ -160,6 +169,12 @@ void Relay::saveKeys(const Runtime& r) const {
   if (!writePrivateFile(data_ / "keys" / (r.config.id + ".json"), r.keys->save().dump(1))) LOGE("keys", "[{}] cannot save the keys", r.config.id);
 }
 
+// FFmpeg's DASH reader stops at the live edge of most servers: there is an own one.
+static bool isDash(const Camera& c) {
+  const auto u = util::Url::parse(c.url);
+  return c.inputType == "pull" && u && u->scheme.rfind("http", 0) == 0 && (u->path.find(".mpd") != u->path.npos || u->pathAndQuery().find("format=mpd") != u->path.npos);
+}
+
 void Relay::startCamera(const Camera& c) {
   auto r = std::make_shared<Runtime>();
   r->config = c;
@@ -169,7 +184,7 @@ void Relay::startCamera(const Camera& c) {
   r->keys->tick(util::nowMs());
   saveKeys(*r);
   if (c.enabled) {
-    const std::string input = r->stream + "~in", web = r->stream + "~web";
+    const std::string input = r->stream + "~in", web = r->stream + "~web", rtc = r->stream + "~rtc";
     r->out = hub_.acquire(r->stream, {"relay", "", c.id, json::object()}, true);
     r->web = hub_.acquire(web, {"relay", "", c.id, json::object()}, true);
     const auto ring = c.encrypt ? r->keys : nullptr;
@@ -178,17 +193,25 @@ void Relay::startCamera(const Camera& c) {
       r->packager->startWorker();
       hub_.subscribe(web, r->packager);
     }
+    bool whip = false;
     for (const auto& p : c.push) {
       if (!p.enabled) continue;
       auto push = std::make_shared<PushOutput>(c.id, PushConfig{p.id, p.url, p.passphrase, p.streamId, p.verifyTls}, ring, c.rotateSeconds);
       push->startWorker();
-      // RTP and RTSP carry the original audio, the others need AAC.
-      hub_.subscribe(p.url.rfind("rt", 0) == 0 && p.url.rfind("rtmp", 0) != 0 ? r->stream : web, push);
+      // RTP and RTSP carry the original audio, WebRTC has formats of its own, the others need AAC.
+      whip |= p.url.rfind("whip", 0) == 0;
+      hub_.subscribe(p.url.rfind("whip", 0) == 0 ? rtc : p.url.rfind("rt", 0) == 0 && p.url.rfind("rtmp", 0) != 0 ? r->stream : web, push);
       r->pushes.push_back(std::move(push));
     }
     r->audio = std::make_shared<AudioStage>(r->web);
     r->audio->startWorker();
     hub_.subscribe(r->stream, r->audio);
+    if (c.outputs.at("webrtc") || whip) {
+      r->rtc = hub_.acquire(rtc, {"relay", "", c.id, json::object()}, true);
+      r->rtcAudio = std::make_shared<AudioStage>(r->rtc, true);
+      r->rtcAudio->startWorker();
+      hub_.subscribe(r->stream, r->rtcAudio);
+    }
 
     SecurityPolicy policy;
     policy.sign = c.sign == "relay" ? SecurityPolicy::Sign::Relay : c.sign == "keep" ? SecurityPolicy::Sign::Keep : SecurityPolicy::Sign::Off;
@@ -202,6 +225,12 @@ void Relay::startCamera(const Camera& c) {
     if (c.inputType == "relay") {
       r->upstream = std::make_unique<Upstream>(hub_, input, UpstreamConfig{c.url, c.relayCamera, c.relayToken, c.relayProtocol, c.verifyTls, c.rtpPort});
       r->upstream->start();
+    } else if (isDash(c)) {
+      r->upstream = std::make_unique<Upstream>(hub_, input, UpstreamConfig{.url = c.url, .protocol = "dash", .verifyTls = c.verifyTls, .direct = true});
+      r->upstream->start();
+    } else if (c.inputType == "pull" && c.url.rfind("whep", 0) == 0) {
+      r->whep = std::make_unique<webrtc::WhepSource>(hub_, input, c.url, c.verifyTls);
+      r->whep->start();
     } else if (c.inputType != "push") {
       vss::ingest::SourceConfig s;
       s.stream = input;
@@ -217,7 +246,8 @@ void Relay::startCamera(const Camera& c) {
         s.options["protocol_whitelist"] = "data,udp,rtp";
       } else {
         s.url = c.url;
-        if (s.protocol == "rtsp" || s.protocol == "rtsps") s.options["rtsp_transport"] = c.transport;
+        if (s.protocol == "rtsp" || s.protocol == "rtsps")
+          s.options["rtsp_transport"] = c.transport == "multicast" ? "udp_multicast" : c.transport == "http" && s.protocol == "rtsps" ? "https" : c.transport;
         if (!c.verifyTls && (s.protocol == "rtsps" || s.protocol == "rtmps" || s.protocol == "https")) s.options["tls_verify"] = 0;
         // Manifests of a web server must not make FFmpeg read local files.
         if (s.protocol == "http" || s.protocol == "https") s.options["protocol_whitelist"] = "http,https,tcp,tls,crypto";
@@ -242,6 +272,7 @@ void Relay::stopCamera(const std::string& id) {
   if (!r || !r->config.enabled) return;
   if (r->upstream) r->upstream->stop();
   if (r->source) r->source->stop();
+  if (r->whep) r->whep->stop();
   hub_.kick(r->stream + "~in");  // a camera that pushes
   const auto drop = [&](const std::string& stream, auto& sink) {
     if (!sink) return;
@@ -250,12 +281,16 @@ void Relay::stopCamera(const std::string& id) {
   };
   drop(r->stream + "~in", r->secure);
   drop(r->stream, r->audio);
+  drop(r->stream, r->rtcAudio);
+  if (const auto s = webrtcServer()) s->kick(r->stream + "~rtc");
   drop(r->stream + "~web", r->packager);
   for (auto& p : r->pushes) {
     hub_.unsubscribe(r->stream, p.get());
+    hub_.unsubscribe(r->stream + "~rtc", p.get());
     drop(r->stream + "~web", p);
   }
   hub_.release(r->web);
+  if (r->rtc) hub_.release(r->rtc);
   hub_.release(r->out);
   hub_.gc();
 }
@@ -319,6 +354,18 @@ void Relay::changePassword(const std::string& password) {
   fs::remove(data_ / kFirstPasswordFile, ec);
 }
 
+json Relay::findCameras() const {
+  // In every network this relay is part of, or only in the one it is limited to.
+  std::vector<std::string> from;
+  if (const auto bind = settings_.server().bind; !bind.empty() && bind != "0.0.0.0") {
+    from = {bind};
+  } else {
+    from = vss::net::localAddresses();
+    from.push_back("127.0.0.1");  // a program on this computer that acts as a camera
+  }
+  return onvif::discover(from, 2000);
+}
+
 // ---------------------------------------------------------------- keys
 
 void Relay::newKeys(Runtime& r, bool revoke, const char* why) {
@@ -331,6 +378,12 @@ void Relay::newKeys(Runtime& r, bool revoke, const char* why) {
   // the new passphrase for new connections. TLS connections get new traffic keys in place.
   if (rtsps_) rtsps_->updateKeys();
   if (rtmps_) rtmps_->updateKeys();
+  // WebRTC cannot change the keys of a connection. Players have the time until the next change to
+  // connect again by themselves; then the relay ends connections with keys that are too old.
+  if (webrtc_ && r.config.encrypt) {
+    if (revoke) webrtc_->kick(r.stream + "~rtc");
+    else webrtc_->expire(r.stream + "~rtc", e->id - 1);
+  }
   if (!revoke) return;
   for (const auto& name : {r.stream, r.stream + "~web"}) {
     if (rtsp_) rtsp_->kick(name);
@@ -434,6 +487,50 @@ vss::srt::SrtKey Relay::srtKey(const std::string& stream, bool publish, const st
   return {epoch->srtPassphrase(), 32, packets};
 }
 
+std::shared_ptr<webrtc::Server> Relay::webrtcServer() const {
+  std::lock_guard lock(mu_);
+  return webrtc_;
+}
+
+std::vector<std::string> Relay::webrtcHosts(std::vector<std::string> hosts) const {
+  const auto s = settings_.server();
+  for (auto& h : hosts)
+    if (h == "localhost") h = "127.0.0.1";
+  if (!s.bind.empty() && s.bind != "0.0.0.0") return {s.bind};
+  if (!s.publicHost.empty())
+    for (const auto& a : vss::net::resolve(s.publicHost)) hosts.push_back(a);
+  for (const auto& a : vss::net::localAddresses()) hosts.push_back(a);
+  return hosts;
+}
+
+webrtc::Server::Answer Relay::webrtcPlay(const std::string& id, const std::string& sdp, const std::string& token, bool admin, const std::string& remote, std::vector<std::string> hosts) {
+  auto why = authorizePlay(id, "webrtc", token);
+  if (admin && why == "invalid access token") why.clear();
+  if (!why.empty()) return {why == "unknown camera" ? 404 : 403, why, ""};
+  const auto server = webrtcServer();
+  if (!server) return {503, "WebRTC is switched off", ""};
+  const auto r = find(id);
+  if (r && r->rtcAudio && r->rtcAudio->reordered()) return {406, "WebRTC cannot carry the B-frames of this camera: switch them off in the camera, or use another protocol", ""};
+  auto a = server->play({"live/" + id + "~rtc", sdp, remote, webrtcHosts(std::move(hosts)), r && r->config.encrypt ? r->keys->current()->id : 0});
+  if (a.status == 406) LOGW("webrtc", "[{}] {}: {}", id, remote, a.text);
+  return a;
+}
+
+webrtc::Server::Answer Relay::webrtcPublish(const std::string& id, const std::string& sdp, const std::string& key, const std::string& remote, std::vector<std::string> hosts) {
+  const auto ok = authorize({Action::Publish, "webrtc", "live/" + id, {{"key", key}}, remote});
+  if (!ok.allowed) return {403, ok.reason, ""};
+  const auto server = webrtcServer();
+  if (!server) return {503, "WebRTC is switched off", ""};
+  auto a = server->publish({ok.stream, sdp, remote, webrtcHosts(std::move(hosts)), 0});
+  if (a.status != 201) LOGW("webrtc", "[{}] camera {}: {}", id, remote, a.text);
+  return a;
+}
+
+bool Relay::webrtcEnd(const std::string& session) {
+  const auto server = webrtcServer();
+  return server && server->end(session);
+}
+
 std::shared_ptr<Packager> Relay::packager(const std::string& id) const {
   const auto r = find(id);
   return r ? r->packager : nullptr;
@@ -499,7 +596,7 @@ void Relay::countHttp(const std::string& camera, const std::string& protocol, co
 }
 
 // Everybody who receives video now, whichever protocol:
-// {"id","camera","protocol","remote","cipher","since","bytes", SRT also "rtt_ms","lost","sent_again"}
+// {"id","camera","protocol","remote","cipher","since","bytes", SRT and WebRTC also "rtt_ms","lost","sent_again"}
 json Relay::viewers() const {
   json all = json::array(), stats = json::array();
   {
@@ -509,6 +606,7 @@ json Relay::viewers() const {
     for (const auto* s : {rtmp_.get(), rtmps_.get()})
       if (s) stats.push_back({{"kind", "rtmp"}, {"list", s->stats().value("sessions", json::array())}});
     if (srt_) stats.push_back({{"kind", "srt"}, {"list", srt_->stats().value("sessions", json::array())}});
+    if (webrtc_) stats.push_back({{"kind", "webrtc"}, {"list", webrtc_->stats()}});
   }
   for (const auto& g : stats) {
     const std::string kind = g["kind"];
@@ -521,7 +619,9 @@ json Relay::viewers() const {
                 {"remote", s.value("remote", "")},
                 {"cipher", s.value("cipher", "")},
                 {"since", s.value(kind == "rtsp" ? "created_at" : "since", "")},
-                {"bytes", s.value(kind == "rtsp" ? "bytes_sent" : "bytes_out", uint64_t{0})}};
+                {"bytes", s.value(kind == "rtsp" ? "bytes_sent" : kind == "webrtc" ? "bytes" : "bytes_out", uint64_t{0})}};
+      if (kind == "webrtc")
+        for (const char* k : {"rtt_ms", "lost", "sent_again"}) v[k] = s[k];
       if (kind == "srt") {
         v["rtt_ms"] = s["srt"].value("rtt_ms", 0.0);
         v["lost"] = s["srt"].value("pkt_send_loss", 0);
@@ -558,7 +658,7 @@ json Relay::status() const {
       const auto in = hub_.find(r->stream + "~in");
       const json input = in ? in->toJson() : json::object();
       const json secure = r->secure->status();
-      const json source = r->upstream ? r->upstream->status() : r->source ? r->source->status() : json::object();
+      const json source = r->upstream ? r->upstream->status() : r->source ? r->source->status() : r->whep ? r->whep->status() : json::object();
       const bool live = input.value("live", false);
       std::string error = source.value("error", "");
       if (live) error = secure.value("error", "");

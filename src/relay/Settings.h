@@ -21,12 +21,13 @@ struct Camera {
   bool enabled = true;
 
   // Where the video comes from:
-  //   pull   any address FFmpeg reads: rtsp(s), rtmp(s), srt, http(s) with HLS, DASH, FLV, TS or MJPEG, udp, rtp
-  //   push   the camera connects to this relay with RTMP, RTSP or SRT and the publish key
+  //   pull   rtsp(s), rtmp(s), srt, http(s) with HLS, DASH, FLV, TS or MJPEG, udp, rtp, whep(s)
+  //   push   the camera connects to this relay with RTMP, RTSP, SRT or WebRTC (WHIP) and the publish key
   //   rtp    RTP or SRTP to a local port, described by an SDP
   //   relay  another camera relayer
   std::string inputType = "pull";
-  std::string url, transport = "tcp", sdp;
+  std::string url, sdp;
+  std::string transport = "tcp";  // of RTSP: tcp, udp, multicast, http (tunnel)
   bool verifyTls = true;
   std::string publishKey, publishPassphrase;
   std::string relayCamera, relayToken, relayProtocol = "srt";
@@ -38,7 +39,7 @@ struct Camera {
   std::string verify = "report";  // report, require, off
 
   bool requireToken = true;
-  std::map<std::string, bool> outputs = {{"rtsp", true}, {"rtmp", true}, {"srt", true}, {"hls", true}, {"dash", true}};
+  std::map<std::string, bool> outputs = {{"rtsp", true}, {"rtmp", true}, {"srt", true}, {"hls", true}, {"dash", true}, {"webrtc", true}};
   double segmentSeconds = 2;
   std::vector<PushTarget> push;
 
@@ -62,7 +63,7 @@ struct Server {
   std::string name;                   // of this relay
   std::string publicHost;             // host name or address in links and in the certificate
   std::string httpBind = "127.0.0.1", bind;  // `bind` is for all other ports, empty: all addresses
-  std::map<std::string, int> ports = {{"http", 8090}, {"https", 8443}, {"rtsp", 8554}, {"rtsps", 8322}, {"rtmp", 1935}, {"rtmps", 1936}, {"srt", 9000}};
+  std::map<std::string, int> ports = {{"http", 8090}, {"https", 8443}, {"rtsp", 8554}, {"rtsps", 8322}, {"rtmp", 1935}, {"rtmps", 1936}, {"srt", 9000}, {"webrtc", 8189}};
   int srtLatencyMs = 200;
   int signingHours = 24;              // life of a signing key, 0: only by hand
   int certificateDays = 90;           // life of our server certificate

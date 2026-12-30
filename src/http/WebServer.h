@@ -32,6 +32,7 @@ class WebServer {
   using Res = httplib::Response;
   void routes(httplib::Server& s, bool tls);
   void media(const Req& req, Res& res, const std::string& protocol, bool tls);
+  void webrtc(const Req& req, Res& res, bool publish);
   bool admin(const Req& req, Res& res) const;
   bool signedIn(const Req& req) const;
   void login(const Req& req, Res& res, bool tls);

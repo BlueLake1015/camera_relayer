@@ -1,5 +1,5 @@
 #pragma once
-// Sends a camera to another server: RTMP(S), RTSP(S), SRT or (S)RTP. Reconnects by itself and
+// Sends a camera to another server: RTMP(S), RTSP(S), SRT, WebRTC (WHIP) or (S)RTP. Reconnects by itself and
 // starts at a keyframe.
 #include <atomic>
 #include <mutex>
@@ -7,6 +7,7 @@
 #include "hub/Sink.h"
 #include "media/Ffmpeg.h"
 #include "relay/Rtp.h"
+#include "webrtc/Client.h"
 
 namespace relay {
 
@@ -41,6 +42,7 @@ class PushOutput : public vss::hub::AsyncSink {
   const int rotateS_;
   RtpSender rtp_;
   const bool isRtp_;
+  std::unique_ptr<webrtc::WhipSender> whip_;  // null: not WebRTC
   vss::media::StreamInfoPtr info_;
   AVFormatContext* ctx_ = nullptr;
   std::vector<int> map_;

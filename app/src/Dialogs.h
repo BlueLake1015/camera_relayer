@@ -28,6 +28,7 @@ class CameraDialog : public QDialog {
  private:
   void save();
   void showAddresses();
+  void find();
   void addTarget(const QJsonObject& target);
   QJsonObject values() const;
 

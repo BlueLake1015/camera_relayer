@@ -1,0 +1,382 @@
+"""Simulated cameras and networks for e2e.py: everything that the relay has to connect to, except for
+what the relay itself can play. Standard library only. The pictures come from FFmpeg."""
+import base64, hashlib, heapq, http.server, random, re, select, socket, socketserver, struct, threading, time, urllib.error, urllib.request
+
+REALM, NONCE, USER, PASSWORD = "camera", "abcdef0123456789", "admin", "se:cret"
+
+
+def digest_ok(header, method, algorithm):
+    """HTTP and RTSP digest login (RFC 2617, RFC 7616)."""
+    f = {k: a or b for k, a, b in re.findall(r'(\w+)=(?:"([^"]*)"|([^\s,]+))', header or "")}
+    if "response" not in f or not (header or "").startswith("Digest"):
+        return False
+    h = lambda s: getattr(hashlib, "sha256" if algorithm == "SHA-256" else "md5")(s.encode()).hexdigest()
+    a1, a2 = h(f"{USER}:{REALM}:{PASSWORD}"), h(f"{method}:{f['uri']}")
+    return f["response"] == h(f"{a1}:{NONCE}:{f['nc']}:{f['cnonce']}:{f['qop']}:{a2}" if f.get("qop") else f"{a1}:{NONCE}:{a2}")
+
+
+def serve(target, bind="127.0.0.1"):
+    """Runs target(connection) in a thread for every TCP connection. Returns the port."""
+    listener = socket.create_server((bind, 0))
+
+    def one(c):
+        try:
+            target(c)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def loop():
+        while True:
+            try:
+                c, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=one, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return listener.getsockname()[1]
+
+
+def pipe(a, b):
+    try:
+        while data := a.recv(65536):
+            b.sendall(data)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- HTTP
+def http_camera(live):
+    """Endless streams, /live/<name>[/md5|/sha256|/basic], and files that FFmpeg puts here for HLS and
+    DASH, which are also at /secret/<login>/... Returns the port.
+    live: name -> (content type, function that starts FFmpeg with the stream on its output)"""
+    files = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_PUT(self):
+            data = b""
+            if self.headers.get("Transfer-Encoding") == "chunked":
+                while size := int(self.rfile.readline(), 16):
+                    data += self.rfile.read(size)
+                    self.rfile.readline()
+                self.rfile.readline()
+            else:
+                data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            files[self.path] = data
+            self.answer(201)
+
+        def do_DELETE(self):
+            files.pop(self.path, None)
+            self.answer(204)
+
+        def answer(self, status, body=b"", *headers):
+            self.send_response(status)
+            for k, v in headers:
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            parts = self.path.strip("/").split("/")
+            login = {"md5": "MD5", "sha256": "SHA-256", "basic": "basic"}.get(parts[1] if parts[0] == "secret" else parts[2] if len(parts) > 2 and parts[0] == "live" else "")
+            sent = self.headers.get("Authorization") or ""
+            if login and not (sent == "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode() if login == "basic" else digest_ok(sent, "GET", login)):
+                return self.answer(401, b"", ("WWW-Authenticate", f'Basic realm="{REALM}"' if login == "basic" else f'Digest realm="{REALM}", nonce="{NONCE}", algorithm={login}, qop="auth"'))
+            if parts[0] != "live":
+                data = files.get("/" + "/".join(parts[2:]) if parts[0] == "secret" else self.path)
+                return self.answer(404) if data is None else self.answer(200, data)
+            kind, start = live[parts[1]]
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            p = start()
+            try:
+                while data := p.stdout.read1(65536):
+                    self.wfile.write(data)
+            except OSError:
+                pass
+            p.kill()
+
+    class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, *a):
+            pass
+    server = Server(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1]
+
+
+# ---------------------------------------------------------------- RTSP
+def rtsp_with_digest(algorithm, behind):
+    """A camera that asks for a digest login, in front of the RTSP server on port `behind`."""
+    def talk(c):
+        up = socket.create_connection(("127.0.0.1", behind))
+        threading.Thread(target=pipe, args=(up, c), daemon=True).start()
+        buf = b""
+        while True:
+            if buf[:1] == b"$" and len(buf) >= 4 and len(buf) >= 4 + int.from_bytes(buf[2:4], "big"):
+                n = 4 + int.from_bytes(buf[2:4], "big")
+                up.sendall(buf[:n])
+                buf = buf[n:]
+            elif buf[:1] != b"$" and b"\r\n\r\n" in buf:
+                head, buf = buf.split(b"\r\n\r\n", 1)
+                text = head.decode()
+                method = text.split()[0]
+                sent = re.search(r"^Authorization: (.*?)\r?$", text, re.M | re.I)
+                if method != "OPTIONS" and not digest_ok(sent and sent[1], method, algorithm):
+                    seq = re.search(r"CSeq: *(\d+)", text, re.I)[1]
+                    c.sendall(f'RTSP/1.0 401 Unauthorized\r\nCSeq: {seq}\r\nWWW-Authenticate: Digest realm="{REALM}", nonce="{NONCE}", algorithm={algorithm}\r\n\r\n'.encode())
+                else:
+                    up.sendall(re.sub(r"\r\nAuthorization:[^\r]*", "", text).encode() + b"\r\n\r\n")
+            else:
+                data = c.recv(65536)
+                if not data:
+                    break
+                buf += data
+        up.close()
+    return serve(talk)
+
+
+def rtsp_over_http(behind):
+    """RTSP in a pair of HTTP requests (QuickTime tunnel): GET for answers and pictures, POST with
+    Base64 for requests."""
+    sessions, lock = {}, threading.Lock()
+
+    def talk(c):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            data = c.recv(65536)
+            if not data:
+                return
+            buf += data
+        head, buf = buf.split(b"\r\n\r\n", 1)
+        cookie = re.search(rb"x-sessioncookie: *(\S+)", head, re.I)[1]
+        with lock:
+            up = sessions.setdefault(cookie, None) or socket.create_connection(("127.0.0.1", behind))
+            sessions[cookie] = up
+        if head.startswith(b"GET"):
+            c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/x-rtsp-tunnelled\r\n\r\n")
+            return pipe(up, c)
+        while True:
+            buf = bytes(b for b in buf if b not in b"\r\n")
+            whole = len(buf) // 4 * 4
+            for i in range(0, whole, 4):  # every request is padded for itself
+                up.sendall(base64.b64decode(buf[i:i + 4]))
+            buf = buf[whole:]
+            data = c.recv(65536)
+            if not data:
+                return
+            buf += data
+    return serve(talk)
+
+
+def rtsp_multicast(sdp, group, port, start):
+    """A camera that sends its pictures to a multicast group. start(): begins sending."""
+    running = []
+
+    def talk(c):
+        buf = b""
+        while True:
+            while b"\r\n\r\n" not in buf:
+                data = c.recv(65536)
+                if not data:
+                    return
+                buf += data
+            head, buf = buf.split(b"\r\n\r\n", 1)
+            text = head.decode()
+            method = text.split()[0]
+            answer, body = [f"CSeq: {re.search(r'CSeq: *(.+)', text, re.I)[1].strip()}", "Session: 1234;timeout=60"], ""
+            status = "200 OK"
+            if method == "OPTIONS":
+                answer.append("Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")
+            elif method == "DESCRIBE":
+                body = sdp
+                answer += ["Content-Type: application/sdp", f"Content-Length: {len(body)}"]
+            elif method == "SETUP":
+                if "multicast" in text:
+                    answer.append(f"Transport: RTP/AVP;multicast;destination={group};port={port}-{port + 1};ttl=1")
+                else:
+                    status = "461 Unsupported Transport"
+            elif method == "PLAY" and not running:
+                running.append(start())
+            c.sendall("\r\n".join([f"RTSP/1.0 {status}", *answer, "", body]).encode())
+    return serve(talk)
+
+
+# ---------------------------------------------------------------- ONVIF
+SOAP = '<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body>{}</s:Body></s:Envelope>'
+
+
+class OnvifCamera:
+    """Answers discovery on the loopback interface and the calls that lead to a stream address.
+    `media2`: also has the newer media service, the only one that knows H.265."""
+
+    def __init__(self, name, uri, media2, clock_offset=0):
+        self.name, self.uri, self.media2, self.offset = name, uri, media2, clock_offset
+        self.port = serve(self.http)
+        self.url = f"http://127.0.0.1:{self.port}/onvif/device_service"
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        s.bind(("", 3702))
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, struct.pack("4s4s", socket.inet_aton("239.255.255.250"), socket.inet_aton("127.0.0.1")))
+        threading.Thread(target=self.discovery, args=(s,), daemon=True).start()
+
+    def discovery(self, s):
+        while True:
+            data, sender = s.recvfrom(65536)
+            if b"Probe" not in data or sender[0] != "127.0.0.1":
+                continue
+            s.sendto(SOAP.format(f"""<d:ProbeMatches xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"><d:ProbeMatch>
+                <a:EndpointReference><a:Address>urn:uuid:{self.name}</a:Address></a:EndpointReference><d:Types>dn:NetworkVideoTransmitter</d:Types>
+                <d:Scopes>onvif://www.onvif.org/name/{self.name}%20Cam onvif://www.onvif.org/hardware/M1 onvif://www.onvif.org/location/Yard</d:Scopes>
+                <d:XAddrs>{self.url}</d:XAddrs></d:ProbeMatch></d:ProbeMatches>""").encode(), sender)
+
+    def allowed(self, body):
+        import datetime
+        f = {k: re.search(rf"<(?:\w+:)?{k}(?:\s[^>]*)?>([^<]*)<", body) for k in ("Username", "Password", "Nonce", "Created")}
+        if not all(f.values()):
+            return False
+        made = datetime.datetime.strptime(f["Created"][1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=self.offset)
+        want = base64.b64encode(hashlib.sha1(base64.b64decode(f["Nonce"][1]) + f["Created"][1].encode() + PASSWORD.encode()).digest()).decode()
+        return f["Username"][1] == USER and f["Password"][1] == want and abs((now - made).total_seconds()) < 10
+
+    def http(self, c):
+        buf = b""
+        while True:
+            while b"\r\n\r\n" not in buf:
+                data = c.recv(65536)
+                if not data:
+                    return
+                buf += data
+            head, buf = buf.split(b"\r\n\r\n", 1)
+            n = int(re.search(rb"Content-Length: *(\d+)", head, re.I)[1])
+            while len(buf) < n:
+                buf += c.recv(65536)
+            body, buf = buf[:n].decode(), buf[n:]
+            status, answer = self.call(body)
+            answer = SOAP.format(answer).encode()
+            c.sendall(f"HTTP/1.1 {status}\r\nContent-Type: application/soap+xml\r\nContent-Length: {len(answer)}\r\n\r\n".encode() + answer)
+
+    def call(self, body):
+        import datetime
+        action = re.search(r"Body[^>]*>\s*<(\w+:)?(\w+)", body)[2]
+        new = "ver20/media" in re.search(r"Body[^>]*>(.*)</", body, re.S)[1]
+        if action == "GetSystemDateAndTime":
+            t = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=self.offset)
+            return "200 OK", f"""<GetSystemDateAndTimeResponse><SystemDateAndTime><tt:UTCDateTime><tt:Time><tt:Hour>{t.hour}</tt:Hour><tt:Minute>{t.minute}</tt:Minute>
+                <tt:Second>{t.second}</tt:Second></tt:Time><tt:Date><tt:Year>{t.year}</tt:Year><tt:Month>{t.month}</tt:Month><tt:Day>{t.day}</tt:Day></tt:Date></tt:UTCDateTime></SystemDateAndTime></GetSystemDateAndTimeResponse>"""
+        if not self.allowed(body):
+            return "400 Bad Request", """<s:Fault><s:Code><s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:NotAuthorized</s:Value></s:Subcode></s:Code><s:Reason><s:Text>Sender not authorized</s:Text></s:Reason></s:Fault>"""
+        # Like a camera behind a router: it only knows its inner address.
+        inner = "http://192.0.2.7/onvif/"
+        if action == "GetDeviceInformation":
+            return "200 OK", f"<GetDeviceInformationResponse><Manufacturer>Example</Manufacturer><Model>{self.name}</Model><FirmwareVersion>1.2</FirmwareVersion><SerialNumber>42</SerialNumber></GetDeviceInformationResponse>"
+        if action == "GetServices":
+            more = f"<Service><Namespace>http://www.onvif.org/ver20/media/wsdl</Namespace><XAddr>{inner}media2</XAddr></Service>" if self.media2 else ""
+            return "200 OK", f"<GetServicesResponse><Service><Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace><XAddr>{inner}media</XAddr></Service>{more}</GetServicesResponse>"
+        size = "<tt:Resolution><tt:Width>{}</tt:Width><tt:Height>{}</tt:Height></tt:Resolution>"
+        if action == "GetProfiles" and new:
+            return "200 OK", f"""<GetProfilesResponse><Profiles token="main"><Name>Main</Name><Configurations><VideoEncoder token="v"><tt:Encoding>H265</tt:Encoding>{size.format(3840, 2160)}
+                <tt:RateControl><tt:FrameRateLimit>25</tt:FrameRateLimit><tt:BitrateLimit>6000</tt:BitrateLimit></tt:RateControl></VideoEncoder><AudioEncoder token="a"><tt:Encoding>MP4A-LATM</tt:Encoding></AudioEncoder></Configurations></Profiles></GetProfilesResponse>"""
+        if action == "GetProfiles":
+            one = """<Profiles token="{0}"><tt:Name>{0}</tt:Name><tt:VideoEncoderConfiguration token="v"><tt:Encoding>H264</tt:Encoding>{1}<tt:RateControl><tt:FrameRateLimit>25</tt:FrameRateLimit></tt:RateControl></tt:VideoEncoderConfiguration></Profiles>"""
+            return "200 OK", "<GetProfilesResponse>" + one.format("high", size.format(1920, 1080)) + one.format("low", size.format(640, 360)) + "</GetProfilesResponse>"
+        if action == "GetStreamUri":
+            return "200 OK", f"<GetStreamUriResponse><Uri>{self.uri}</Uri></GetStreamUriResponse>" if new else f"<GetStreamUriResponse><MediaUri><tt:Uri>{self.uri}</tt:Uri></MediaUri></GetStreamUriResponse>"
+        return "400 Bad Request", "<s:Fault><s:Reason><s:Text>Action not supported</s:Text></s:Reason></s:Fault>"
+
+
+# ---------------------------------------------------------------- WebRTC
+def browser_offer():
+    """Shortened offer of a browser that wants to watch."""
+    common = ["c=IN IP4 0.0.0.0", "a=rtcp:9 IN IP4 0.0.0.0", "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx", "a=ice-options:trickle",
+              "a=fingerprint:sha-256 " + ":".join(["AB"] * 32), "a=setup:actpass", "a=recvonly", "a=rtcp-mux"]
+    return "\r\n".join(["v=0", "o=- 1 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0 1", "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99", *common, "a=mid:0",
+                        "a=rtpmap:96 VP8/90000", "a=rtpmap:97 rtx/90000", "a=fmtp:97 apt=96", "a=rtpmap:98 H264/90000", "a=rtcp-fb:98 nack", "a=rtcp-fb:98 transport-cc",
+                        "a=fmtp:98 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f", "a=rtpmap:99 H264/90000",
+                        "a=fmtp:99 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+                        "m=audio 9 UDP/TLS/RTP/SAVPF 111 8", *common, "a=mid:1", "a=rtpmap:111 opus/48000/2", "a=fmtp:111 minptime=10;useinbandfec=1", "a=rtpmap:8 PCMA/8000", ""])
+
+
+class BadNetwork:
+    """Stands between a WHEP or WHIP client and the relay with the HTTP port `behind`. It passes the
+    session descriptions on, but puts its own UDP port into the answer. Media packets are delayed,
+    get out of order and are lost."""
+
+    def __init__(self, behind, loss, delay, jitter):
+        self.behind, self.loss, self.delay, self.jitter = behind, loss, delay, jitter
+        self.dropped = self.passed = 0
+        self.random = random.Random(1)
+        self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.front.bind(("127.0.0.1", 0))
+        self.target = None
+        network = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def pass_on(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                headers = {k: v for k, v in self.headers.items() if k in ("Content-Type", "Authorization")}
+                request = urllib.request.Request(f"http://127.0.0.1:{network.behind}{self.path}", body or None, headers, method=self.command)
+                try:
+                    with urllib.request.urlopen(request, timeout=10) as r:
+                        status, answer, got = r.status, r.read(), r.headers
+                except urllib.error.HTTPError as e:
+                    status, answer, got = e.code, e.read(), e.headers
+                if port := re.search(rb"127\.0\.0\.1 (\d+) typ host", answer):
+                    network.target = ("127.0.0.1", int(port[1]))
+                    answer = answer.replace(b" " + port[1] + b" typ", b" %d typ" % network.front.getsockname()[1])
+                self.send_response(status)
+                for k in ("Content-Type", "Location"):
+                    if got.get(k):
+                        self.send_header(k, got[k])
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+            do_POST = do_DELETE = pass_on
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        behind, client_of, queue, n = {}, {}, [], 0  # one socket per client, so that answers find it
+        while True:
+            wait = max(0, min(0.05, queue[0][0] - time.monotonic())) if queue else 0.05
+            for s in select.select([self.front, *behind.values()], [], [], wait)[0]:
+                try:
+                    data, sender = s.recvfrom(65536)
+                except OSError:
+                    continue
+                if s is self.front:
+                    if sender not in behind:
+                        behind[sender] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        behind[sender].bind(("127.0.0.1", 0))
+                        client_of[behind[sender]] = sender
+                    out = (behind[sender], self.target)
+                else:
+                    out = (self.front, client_of[s])
+                if self.random.random() < self.loss:
+                    self.dropped += 1
+                    continue
+                self.passed += 1
+                n += 1
+                heapq.heappush(queue, (time.monotonic() + self.delay + self.random.random() * self.jitter, n, data, *out))
+            while queue and queue[0][0] <= time.monotonic():
+                _, _, data, s, to = heapq.heappop(queue)
+                s.sendto(data, to)

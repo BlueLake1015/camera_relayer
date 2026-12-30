@@ -332,7 +332,7 @@ CameraPage::CameraPage(Api& api, Relay& relay) : Page(api, relay) {
   v->addLayout(charts);
 
   tabs_ = new QTabWidget;
-  tabs_->setMinimumHeight(290);
+  tabs_->setMinimumHeight(360);
   auto* addressPage = new QWidget;
   auto* a = new QGridLayout(addressPage);
   a->setContentsMargins(16, 14, 16, 14);
@@ -345,7 +345,8 @@ CameraPage::CameraPage(Api& api, Relay& relay) : Page(api, relay) {
   a->addWidget(newLabel(tr("Access token"), "muted"), 0, 0);
   a->addWidget(token_, 0, 1, Qt::AlignLeft);
   connect(token_, &QComboBox::currentIndexChanged, this, &CameraPage::updateAddresses);
-  for (int i = 0; i < 5; ++i) {
+  constexpr int kAddresses = 7;
+  for (int i = 0; i < kAddresses; ++i) {
     auto* name = new QLabel;
     auto* line = new QLineEdit;
     line->setReadOnly(true);
@@ -363,8 +364,8 @@ CameraPage::CameraPage(Api& api, Relay& relay) : Page(api, relay) {
   }
   addressHint_ = newLabel("", "muted");
   addressHint_->setWordWrap(true);
-  a->addWidget(addressHint_, 6, 0, 1, 3);
-  a->setRowStretch(7, 1);
+  a->addWidget(addressHint_, kAddresses + 1, 0, 1, 3);
+  a->setRowStretch(kAddresses + 2, 1);
   viewers_ = newTable({tr("Address"), tr("Protocol"), tr("Encryption"), tr("Since"), tr("Sent")}, 2);
   targets_ = newTable({tr("Destination"), tr("State"), tr("Problem"), tr("Sent")}, 2);
   events_ = newTable({tr("Time"), tr("Event")}, 1);
@@ -508,6 +509,12 @@ void CameraPage::updateAddresses() {
     const auto stream = QString::fromLatin1(QUrl::toPercentEncoding("live/" + id_ + query));
     list.append({"SRT", QStringLiteral("srt://%1:%2?mode=caller&streamid=").arg(host).arg(ports["srt"].toInt()) + stream + (encrypted ? "&passphrase=" + (passphrase_.isEmpty() ? QStringLiteral("…") : passphrase_) : "")});
   }
+  if (out["webrtc"].toBool() && ports["webrtc"].toInt() && ports["https"].toInt()) {
+    const auto base = QStringLiteral("https://%1:%2").arg(host).arg(ports["https"].toInt());
+    list.append({"WebRTC", base + "/whep/" + id_ + query});
+    // Behind #, so that the token is not sent to the server with the address.
+    list.append({tr("Browser"), base + "/watch.html#camera=" + id_ + (needsToken ? "&token=" + token : QString())});
+  }
   add("hls", "HLS", "https", "https://%1:%2/hls/" + id_ + "/index.m3u8" + query);
   add("dash", "DASH", "https", "https://%1:%2/dash/" + id_ + "/manifest.mpd" + query);
   for (int i = 0; i < addresses_.size(); ++i) {
@@ -545,7 +552,7 @@ void CameraPage::refresh() {
   set(uptime_, text(durationText(c["uptime_s"].toDouble())), live);
   QStringList converted;
   if (c["converted"].toBool()) converted << tr("video to H.264");
-  if (c["audio_converted"].toBool()) converted << tr("audio to AAC, except for RTSP");
+  if (c["audio_converted"].toBool()) converted << tr("audio to AAC, except for RTSP and WebRTC");
   set(conversion_, text(converted.join(", ")), !converted.isEmpty());
   const auto keys = c["keys"].toObject();
   set(encryption_, encryptionState(c));
@@ -855,7 +862,7 @@ SettingsPage::SettingsPage(Api& api, Relay& relay) : Page(api, relay) {
 
   f = section(tr("Ports"));
   const QPair<QString, QString> ports[] = {{"https", tr("HTTPS: this program, HLS, DASH, keys")}, {"http", tr("HTTP, only for this computer")}, {"rtsps", "RTSPS"}, {"rtsp", "RTSP"},
-                                           {"rtmps", "RTMPS"}, {"rtmp", "RTMP"}, {"srt", "SRT (UDP)"}};
+                                           {"rtmps", "RTMPS"}, {"rtmp", "RTMP"}, {"srt", "SRT (UDP)"}, {"webrtc", "WebRTC (UDP)"}};
   for (const auto& [id, text] : ports) {
     auto* s = spin(0, 65535, {}, tr("Off"));
     ports_.append({id, s});

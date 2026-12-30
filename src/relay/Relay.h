@@ -17,6 +17,7 @@
 #include "rtmp/RtmpServer.h"
 #include "rtsp/RtspServer.h"
 #include "srt/SrtServer.h"
+#include "webrtc/Server.h"
 
 namespace relay {
 
@@ -46,6 +47,7 @@ class Relay {
   bool putServer(const json& config);
   void changePassword(const std::string& password);
   void event(const std::string& level, const std::string& camera, const std::string& text);
+  json findCameras() const;  // ONVIF, takes about two seconds
 
   // ---- monitoring
   json status() const;
@@ -63,6 +65,11 @@ class Relay {
   std::string sdp(const std::string& camera, const std::string& pushId) const;
   std::shared_ptr<Packager> packager(const std::string& camera) const;
   std::shared_ptr<KeyRing> keys(const std::string& camera) const;
+  // Session descriptions of WebRTC. `token`: access token or publish key. `admin`: signed in, needs no
+  // token. `hosts`: addresses that this relay was reached by, they are offered first.
+  webrtc::Server::Answer webrtcPlay(const std::string& camera, const std::string& sdp, const std::string& token, bool admin, const std::string& remote, std::vector<std::string> hosts);
+  webrtc::Server::Answer webrtcPublish(const std::string& camera, const std::string& sdp, const std::string& key, const std::string& remote, std::vector<std::string> hosts);
+  bool webrtcEnd(const std::string& session);
   // HLS and DASH players make single requests; they count as connected for a while.
   void countHttp(const std::string& camera, const std::string& protocol, const std::string& remote, size_t bytes);
 
@@ -89,6 +96,8 @@ class Relay {
   void stopCamera(const std::string& id);
   void startServers();
   void stopServers();
+  std::shared_ptr<webrtc::Server> webrtcServer() const;
+  std::vector<std::string> webrtcHosts(std::vector<std::string> hosts) const;
   void applyCertificate();
   void writeTrust();
   vss::hub::AuthResult authorize(const vss::hub::AuthRequest& r) const;
@@ -112,6 +121,7 @@ class Relay {
   std::unique_ptr<vss::rtsp::RtspServer> rtsp_, rtsps_;
   std::unique_ptr<vss::rtmp::RtmpServer> rtmp_, rtmps_;
   std::unique_ptr<vss::srt::SrtServer> srt_;
+  std::shared_ptr<webrtc::Server> webrtc_;
   json serverErrors_ = json::object();
 
   mutable std::mutex eventMu_;

@@ -134,9 +134,9 @@ void Camera::check() const {
     bad("The id must have 1 to 40 letters, digits, '-' or '_'");
   if (name.size() > 100) bad("The name is too long");
   if (inputType == "pull") {
-    static const std::set<std::string> known = {"rtsp", "rtsps", "rtmp", "rtmps", "srt", "http", "https", "udp", "rtp"};
+    static const std::set<std::string> known = {"rtsp", "rtsps", "rtmp", "rtmps", "srt", "http", "https", "udp", "rtp", "whep", "wheps"};
     const auto u = util::Url::parse(url);
-    if (!u || u->host.empty() || !known.count(scheme(url))) bad("The address must start with rtsp, rtsps, rtmp, rtmps, srt, http, https, udp or rtp");
+    if (!u || u->host.empty() || !known.count(scheme(url))) bad("The address must start with rtsp, rtsps, rtmp, rtmps, srt, http, https, udp, rtp, whep or wheps");
   } else if (inputType == "relay") {
     if (scheme(url) != "https" && scheme(url) != "http") bad("The address of the other relay must be like https://host:8443");
     const auto host = hostOf(url);
@@ -150,7 +150,7 @@ void Camera::check() const {
   } else if (inputType != "push") {
     bad("Unknown input type " + inputType);
   }
-  if (transport != "tcp" && transport != "udp") bad("The RTSP transport must be tcp or udp");
+  if (!std::set<std::string>{"tcp", "udp", "multicast", "http"}.count(transport)) bad("The RTSP transport must be tcp, udp, multicast or http");
   if (publishKey.size() > 100 || publishKey.find_first_of(" ,=&?/#") != publishKey.npos) bad("The publish key must not contain spaces or , = & ? / #");
   if (!publishPassphrase.empty() && (publishPassphrase.size() < 10 || publishPassphrase.size() > 79)) bad("An SRT passphrase must have 10 to 79 characters");
   if (rotateSeconds && rotateSeconds < 10) bad("Keys can be changed every 10 seconds at most");
@@ -159,11 +159,12 @@ void Camera::check() const {
   for (const auto& p : push) {
     const auto u = util::Url::parse(p.url);
     const auto s = scheme(p.url);
-    if (!u || u->host.empty() || !std::set<std::string>{"rtmp", "rtmps", "rtsp", "rtsps", "srt", "rtp"}.count(s))
-      bad("A push address must start with rtmps, rtsps, srt, rtp, rtmp or rtsp");
+    if (!u || u->host.empty() || !std::set<std::string>{"rtmp", "rtmps", "rtsp", "rtsps", "srt", "rtp", "whip", "whips"}.count(s))
+      bad("A push address must start with rtmps, rtsps, srt, whips, rtp, rtmp, rtsp or whip");
     if ((s == "srt" || s == "rtp") && !u->port) bad("The push address needs a port: " + s + "://" + u->host + ":port");
     if (!p.passphrase.empty() && (p.passphrase.size() < 10 || p.passphrase.size() > 79)) bad("An SRT passphrase must have 10 to 79 characters");
-    if (encrypt && (s == "rtmp" || s == "rtsp" || (s == "srt" && p.passphrase.empty())))
+    // WebRTC is always encrypted, but its keys are only safe if they are agreed on over HTTPS.
+    if (encrypt && (s == "rtmp" || s == "rtsp" || s == "whip" || (s == "srt" && p.passphrase.empty())))
       bad(s == "srt" ? "This camera is encrypted: the SRT push needs a passphrase" : "This camera is encrypted: push with " + s + "s instead of " + s);
   }
 }
@@ -198,7 +199,8 @@ Server Server::fromJson(const json& j, const Server* old) {
   if (j.contains("ports"))
     for (auto& [name, port] : s.ports) port = static_cast<int>(number(j["ports"], name.c_str(), port, 0, 65535, "A port"));
   for (const auto& [name, port] : s.ports)
-    if (port && name != "srt" && !used.insert(port).second) bad("Port " + std::to_string(port) + " is used twice");
+    if (port && name != "srt" && name != "webrtc" && !used.insert(port).second) bad("Port " + std::to_string(port) + " is used twice");
+  if (s.ports["srt"] && s.ports["srt"] == s.ports["webrtc"]) bad("SRT and WebRTC cannot use the same UDP port");
   if (!s.ports["https"] && !s.ports["http"]) bad("The web page needs a port");
   s.srtLatencyMs = static_cast<int>(number(j, "srt_latency_ms", s.srtLatencyMs, 20, 10000, "The SRT latency"));
   s.signingHours = static_cast<int>(number(j, "signing_hours", s.signingHours, 0, 24 * 366, "The life of a signing key"));

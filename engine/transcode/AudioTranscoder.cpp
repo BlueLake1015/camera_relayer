@@ -151,6 +151,8 @@ bool AudioTranscoder::open(const Track& in, const AudioSettings& s, std::string*
   c->bit_rate = s.bitrate;
   c->time_base = AVRational{1, c->sample_rate};
   c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+  if (codec->capabilities & AV_CODEC_CAP_EXPERIMENTAL) c->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;  // Opus of FFmpeg
+  if (codec->id == AV_CODEC_ID_OPUS) av_opt_set(c->priv_data, "opus_delay", "20", 0);  // it collects 360 ms otherwise
   int ret = avcodec_open2(c, codec, nullptr);
   if (ret < 0) {
     *err = "open audio encoder " + s.encoder + ": " + averr(ret);

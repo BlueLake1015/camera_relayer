@@ -17,6 +17,7 @@
 #include <QStackedWidget>
 #include <QTabWidget>
 
+#include "FindDialog.h"
 #include "Format.h"
 
 bool confirmed(QWidget* parent, const QString& title, const QString& text, const QString& action) {
@@ -99,11 +100,23 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
     auto* l = sourcePage();  // pull
     url_ = new QLineEdit(in["url"].toString());
     url_->setPlaceholderText("rtsp://user:password@192.168.1.20/stream1");
-    transport_ = combo({{"tcp", tr("TCP (reliable)")}, {"udp", "UDP"}}, in["transport"].toString("tcp"));
+    url_->setObjectName("url");
+    auto* find = new QPushButton(tr("Find cameras …"));
+    find->setObjectName("find");
+    find->setAutoDefault(false);
+    connect(find, &QPushButton::clicked, this, &CameraDialog::find);
+    transport_ = combo({{"tcp", tr("TCP (reliable)")}, {"udp", "UDP"}, {"multicast", tr("UDP multicast")}, {"http", tr("HTTP tunnel")}}, in["transport"].toString("tcp"));
     verifyTls_ = check(tr("Check the certificate of the camera"), in["verify_tls"].toBool(true));
     l->addRow(tr("&Address"), url_);
-    l->addRow("", newHint(tr("RTSP(S), RTMP(S), SRT, HLS, DASH, HTTP (MJPEG, FLV, TS), or MPEG-TS over UDP and RTP.")));
+    l->addRow("", newHint(tr("RTSP(S), RTMP(S), SRT, HLS, DASH, HTTP (MJPEG, FLV, TS), MPEG-TS over UDP and RTP, or WebRTC with whep:// and wheps://, a token as wheps://:token@host/…")));
+    l->addRow("", find);
+    l->itemAt(l->rowCount() - 1, QFormLayout::FieldRole)->setAlignment(Qt::AlignLeft);
     l->addRow(tr("RTSP &transport"), transport_);
+    auto* tunnel = newHint(tr("The port in the address must be the one for HTTP, often 80: rtsp://camera:80/stream1"));
+    l->addRow("", tunnel);
+    const auto showTunnel = [this, tunnel] { tunnel->setVisible(transport_->currentData() == "http"); };
+    connect(transport_, &QComboBox::currentIndexChanged, this, showTunnel);
+    showTunnel();
     l->addRow(verifyTls_);
     l->addRow(newHint(tr("Many cameras have a certificate of their own: add it to the trusted certificates in the settings, or switch the check off.")));
   }
@@ -116,7 +129,7 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
     cameraAddresses_ = new QPlainTextEdit;
     cameraAddresses_->setReadOnly(true);
     cameraAddresses_->setLineWrapMode(QPlainTextEdit::NoWrap);
-    cameraAddresses_->setMinimumHeight(118);
+    cameraAddresses_->setMinimumHeight(150);
     l->addRow(tr("&Publish key"), publishKey_);
     l->addRow("", newHint(tr("Only a camera that knows this key can send.")));
     l->addRow(tr("SRT pass&phrase"), publishPassphrase_);
@@ -188,7 +201,7 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
   sign_ = combo({{"relay", tr("Sign with the key of this relay")}, {"keep", tr("Pass on the signature of the source")}, {"off", tr("Do not sign")}}, sec["sign"].toString("relay"));
   verify_ = combo({{"report", tr("Check and report")}, {"require", tr("Relay only if it is valid")}, {"off", tr("Do not check")}}, sec["verify"].toString("report"));
   f->addRow(encrypt_);
-  f->addRow(newHint(tr("RTSPS, RTMPS, SRTP, SRT with AES-256, HLS with AES-128 and DASH with Common Encryption. Unencrypted connections are refused.")));
+  f->addRow(newHint(tr("RTSPS, RTMPS, SRTP, WebRTC, SRT with AES-256, HLS with AES-128 and DASH with Common Encryption. Unencrypted connections are refused.")));
   f->addRow(tr("Change the &key every"), rotate_);
   f->addRow("", newHint(tr("Receivers are not interrupted.")));
   f->addRow(requireToken_);
@@ -202,7 +215,7 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
   auto* outPage = new QWidget;
   f = form(outPage);
   f->addRow(new QLabel(tr("Receivers can use:")));
-  for (const char* p : {"rtsp", "rtmp", "srt", "hls", "dash"}) {
+  for (const char* p : {"rtsp", "rtmp", "srt", "webrtc", "hls", "dash"}) {
     outputs_.append({p, check(protocolText(p), out[QLatin1String(p)].toBool(true))});
     f->addRow(outputs_.last().second);
   }
@@ -221,7 +234,7 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
   auto* targetPage = new QWidget;
   auto* tv = new QVBoxLayout(targetPage);
   tv->setContentsMargins(18, 18, 18, 18);
-  tv->addWidget(newHint(tr("The relay sends this camera to other servers: rtmps, rtsps, srt or rtp. Cameras without encryption can also use rtmp and rtsp. RTP is sent as SRTP if the camera is encrypted.")));
+  tv->addWidget(newHint(tr("The relay sends this camera to other servers: rtmps, rtsps, srt, whips (WebRTC) or rtp. Cameras without encryption can also use rtmp, rtsp and whip. RTP is sent as SRTP if the camera is encrypted.")));
   auto* list = new QWidget;
   list->setObjectName("scrolled");
   targetList_ = new QVBoxLayout(list);
@@ -262,7 +275,22 @@ void CameraDialog::showAddresses() {
   for (const char* p : {"rtmps", "rtsps", "rtmp", "rtsp"})
     if (const int port = ports_[QLatin1String(p)].toInt()) lines << QStringLiteral("%1://%2:%3/%4").arg(p, host_).arg(port).arg(path);
   if (const int port = ports_["srt"].toInt()) lines << QStringLiteral("srt://%1:%2?streamid=publish:%3").arg(host_).arg(port).arg(path);
+  if (ports_["webrtc"].toInt())
+    for (const char* p : {"https", "http"})
+      if (const int port = ports_[QLatin1String(p)].toInt(); port && (p[4] || host_ == "127.0.0.1" || host_ == "localhost"))
+        lines << QStringLiteral("%1://%2:%3/whip/%4?key=%5").arg(p, host_).arg(port).arg(id().isEmpty() ? "camera" : id(), publishKey_->text());
   cameraAddresses_->setPlainText(lines.join('\n'));
+}
+
+void CameraDialog::find() {
+  FindDialog d(api_, this);
+  if (d.exec() != QDialog::Accepted) return;
+  url_->setText(d.url());
+  url_->setCursorPosition(0);
+  if (name_->text().trimmed().isEmpty()) {
+    name_->setText(d.name());
+    emit name_->textEdited(d.name());  // the id follows
+  }
 }
 
 void CameraDialog::addTarget(const QJsonObject& t) {

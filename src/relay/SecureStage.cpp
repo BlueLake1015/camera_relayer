@@ -244,48 +244,65 @@ void SecureStage::handleEnd() {
 
 // ---------------------------------------------------------------- AudioStage
 
-AudioStage::AudioStage(std::shared_ptr<vss::hub::Stream> out) : AsyncSink("audio:" + out->name(), 2000), out_(std::move(out)) {}
+AudioStage::AudioStage(std::shared_ptr<vss::hub::Stream> out, bool webrtc) : AsyncSink("audio:" + out->name(), 2000), out_(std::move(out)), webrtc_(webrtc) {}
 AudioStage::~AudioStage() { stopWorker(); }
 
+bool AudioStage::fits(const AVCodecParameters& p) const {
+  if (!webrtc_) return p.codec_id == AV_CODEC_ID_AAC;
+  return p.codec_id == AV_CODEC_ID_OPUS || ((p.codec_id == AV_CODEC_ID_PCM_ALAW || p.codec_id == AV_CODEC_ID_PCM_MULAW) && p.sample_rate == 8000 && p.ch_layout.nb_channels == 1);
+}
+
 void AudioStage::handleStart(const StreamInfoPtr& info) {
-  aac_.reset();
+  encoder_.reset();
+  lastPts_ = INT64_MIN;
+  reordered_ = false;
   track_ = info->firstAudio();
   auto out = std::make_shared<StreamInfo>(*info);
-  if (track_ >= 0 && info->tracks[track_].par->codec_id != AV_CODEC_ID_AAC) {
+  if (track_ >= 0 && !fits(*info->tracks[track_].par)) {
     vss::transcode::AudioSettings s;
     const auto& par = *info->tracks[track_].par;
     s.bitrate = par.sample_rate <= 16000 ? 48000 : 128000;
     s.sampleRate = par.sample_rate <= 16000 ? 16000 : 48000;
+    if (webrtc_) {
+      s.encoder = "opus";
+      s.channels = std::clamp(par.ch_layout.nb_channels, 1, 2);
+      s.bitrate = s.channels == 1 ? 64000 : 112000;
+      s.sampleRate = 48000;
+    }
     std::string err;
-    aac_ = std::make_unique<vss::transcode::AudioTranscoder>();
-    if (aac_->open(info->tracks[track_], s, &err)) {
-      out->tracks[track_].par = aac_->codecPar();
-      out->tracks[track_].timeBase = aac_->timeBase();
+    encoder_ = std::make_unique<vss::transcode::AudioTranscoder>();
+    if (encoder_->open(info->tracks[track_], s, &err)) {
+      out->tracks[track_].par = encoder_->codecPar();
+      out->tracks[track_].timeBase = encoder_->timeBase();
     } else {
-      LOGW("relay", "{}: audio is left out of RTMP, SRT, HLS and DASH: {}", out_->name(), err);
-      aac_.reset();
+      LOGW("relay", "{}: audio is left out of {}: {}", out_->name(), webrtc_ ? "WebRTC" : "RTMP, SRT, HLS and DASH", err);
+      encoder_.reset();
       out->tracks.erase(out->tracks.begin() + track_);
       for (size_t i = 0; i < out->tracks.size(); ++i) out->tracks[i].index = static_cast<int>(i);
       track_ = -2;
     }
   }
-  converting_ = aac_ != nullptr;
+  converting_ = encoder_ != nullptr;
   if (!out->tracks.empty()) out_->start(out);
 }
 
 void AudioStage::handlePacket(const PacketPtr& p) {
+  if (p->isVideo()) {
+    if (p->pts() < lastPts_) reordered_ = true;
+    lastPts_ = p->pts();
+  }
   if (track_ == -2) {  // audio left out
     if (p->isVideo()) out_->push(Packet::make(p->av(), out_->info()->firstVideo(), p->timeBase(), p->type()));
     return;
   }
-  if (aac_ && p->track() == track_)
-    aac_->push(p->av(), [&](AVPacket* a, AVRational tb) { out_->push(Packet::make(a, track_, tb, AVMEDIA_TYPE_AUDIO)); });
+  if (encoder_ && p->track() == track_)
+    encoder_->push(p->av(), [&](AVPacket* a, AVRational tb) { out_->push(Packet::make(a, track_, tb, AVMEDIA_TYPE_AUDIO)); });
   else
     out_->push(p);
 }
 
 void AudioStage::handleEnd() {
-  aac_.reset();
+  encoder_.reset();
   out_->end();
 }
 

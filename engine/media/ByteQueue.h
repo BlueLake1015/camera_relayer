@@ -38,8 +38,9 @@ class PacketQueue {
  public:
   explicit PacketQueue(size_t maxPackets = 8192) : max_(maxPackets) {}
   void push(const uint8_t* data, size_t len);
-  int pop(uint8_t* out, int maxLen, int timeoutMs);  // bytes, 0 on timeout
-  void clear();
+  int pop(uint8_t* out, int maxLen, int timeoutMs);  // bytes, 0 on timeout, -1 on closed+empty
+  void clear();  // also opens it again
+  void close();
   void wake();
 
  private:
@@ -47,6 +48,7 @@ class PacketQueue {
   std::condition_variable cv_;
   std::deque<std::string> q_;
   size_t max_;
+  bool closed_ = false;
 };
 
 }  // namespace vss::media

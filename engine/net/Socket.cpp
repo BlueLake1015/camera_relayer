@@ -529,6 +529,12 @@ bool UdpSocket::setBroadcast(bool on) {
   return setsockopt(fd_, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&v), sizeof(v)) == 0;
 }
 
+bool UdpSocket::setMulticastInterface(const std::string& ip) {
+  in_addr a{};
+  if (fd_ == kInvalidSocket || inet_pton(AF_INET, ip.c_str(), &a) != 1) return false;
+  return setsockopt(fd_, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&a), sizeof(a)) == 0;
+}
+
 bool UdpSocket::sendTo(const std::string& ip, int port, const void* data, size_t len) {
   if (fd_ == kInvalidSocket) return false;
   sockaddr_in sa{};

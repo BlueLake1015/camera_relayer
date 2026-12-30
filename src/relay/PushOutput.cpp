@@ -9,7 +9,7 @@ using namespace vss::media;
 bool PushConfig::secure(const std::string& url, const std::string& passphrase) {
   const auto u = util::Url::parse(url);
   if (!u) return false;
-  return u->scheme == "rtmps" || u->scheme == "rtsps" || u->scheme == "rtp" || (u->scheme == "srt" && passphrase.size() >= 10);
+  return u->scheme == "rtmps" || u->scheme == "rtsps" || u->scheme == "rtp" || u->scheme == "whips" || (u->scheme == "srt" && passphrase.size() >= 10);
 }
 
 PushOutput::PushOutput(std::string camera, PushConfig config, std::shared_ptr<KeyRing> keys, int rotateSeconds)
@@ -18,7 +18,9 @@ PushOutput::PushOutput(std::string camera, PushConfig config, std::shared_ptr<Ke
       config_(std::move(config)),
       rotateS_(rotateSeconds),
       rtp_(util::Url::parse(config_.url)->host, util::Url::parse(config_.url)->port, keys),
-      isRtp_(util::Url::parse(config_.url)->scheme == "rtp") {}
+      isRtp_(util::Url::parse(config_.url)->scheme == "rtp") {
+  if (config_.url.rfind("whip", 0) == 0) whip_ = std::make_unique<webrtc::WhipSender>(config_.url, config_.verifyTls);
+}
 
 PushOutput::~PushOutput() {
   quit_ = true;
@@ -45,6 +47,8 @@ bool PushOutput::open() {
   const auto u = *util::Url::parse(config_.url);
   if (isRtp_) {
     open_ = rtp_.open(*info_, &error);
+  } else if (whip_) {
+    open_ = whip_->open(*info_, [this] { return quit_.load(); }, &error);
   } else {
     const std::string format = u.scheme.rfind("rtmp", 0) == 0 ? "flv" : u.scheme.rfind("rtsp", 0) == 0 ? "rtsp" : "mpegts";
     json options = json::object();
@@ -111,6 +115,7 @@ bool PushOutput::open() {
 
 void PushOutput::close(bool trailer) {
   rtp_.close();
+  if (whip_) whip_->close();
   if (ctx_) {
     deadline_ = util::steadyMs() + 2000;
     if (open_ && trailer) av_write_trailer(ctx_);
@@ -162,6 +167,13 @@ void PushOutput::handlePacket(const PacketPtr& pkt) {
     if (!rtp_.write(*pkt)) LOGD("push", "[{}] RTP packet not sent", camera_);
     std::lock_guard lock(mu_);
     bytes_ = rtp_.bytes();
+    return;
+  }
+  if (whip_) {
+    std::string error;
+    if (!whip_->write(pkt, &error)) return fail("connection lost: " + error);
+    std::lock_guard lock(mu_);
+    bytes_ = whip_->bytes();
     return;
   }
   const int out = map_[pkt->track()];

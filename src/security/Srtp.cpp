@@ -138,13 +138,15 @@ std::string SrtpReceiver::rtp(const uint8_t* d, size_t n, uint32_t ssrc) {
   }
   const uint64_t index = uint64_t(roc) << 16 | seq;
   if (!s.started || index > s.top) {
-    const uint64_t shift = s.started ? index - s.top : 64;
-    s.window = shift >= 64 ? 1 : s.window << shift | 1;
+    const uint64_t shift = s.started ? index - s.top : s.window.size();
+    if (shift >= s.window.size()) s.window.reset();
+    else s.window <<= shift;
+    s.window.set(0);
     s.top = index;
   } else {
     const uint64_t age = s.top - index;
-    if (age >= 64 || s.window >> age & 1) return {};  // replayed, or too old to tell
-    s.window |= uint64_t{1} << age;
+    if (age >= s.window.size() || s.window[age]) return {};  // replayed, or too old to tell
+    s.window.set(age);
   }
   s.started = true;
   streams_[ssrc] = s;

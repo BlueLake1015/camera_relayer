@@ -30,7 +30,7 @@ QString durationText(double seconds) {
   }
   return tr("%1 days").arg((s + 43200) / 86400);
 }
-QString protocolText(const QString& id) { return id.toUpper(); }
+QString protocolText(const QString& id) { return id == "webrtc" ? QStringLiteral("WebRTC") : id.toUpper(); }
 
 QString tracksText(const QJsonArray& tracks) {
   static const QHash<QString, QString> names = {{"h264", "H.264"}, {"hevc", "H.265"}, {"mjpeg", "MJPEG"}, {"mpeg4", "MPEG-4"}, {"aac", "AAC"}, {"pcm_alaw", "G.711 A-law"},

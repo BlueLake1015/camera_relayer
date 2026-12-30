@@ -139,7 +139,7 @@ int FFmpegSource::datagramRead(void* opaque, uint8_t* buf, int size) {
   auto* self = static_cast<FFmpegSource*>(opaque);
   for (;;) {
     if (interruptCb(self)) return AVERROR_EXIT;
-    if (int n = self->cfg_.datagrams->pop(buf, size, 200); n > 0) return n;
+    if (int n = self->cfg_.datagrams->pop(buf, size, 200); n != 0) return n > 0 ? n : AVERROR_EOF;
   }
 }
 
@@ -180,6 +180,8 @@ void FFmpegSource::run() {
 
 bool FFmpegSource::session() {
   state_ = State::Connecting;
+  // Packets of an earlier connection. The first one may have some waiting already.
+  if (cfg_.datagrams && lastInfo_) cfg_.datagrams->clear();
   if (cfg_.prepare) {
     if (const std::string err = cfg_.prepare(cfg_); !err.empty()) {
       setError(err);
@@ -208,7 +210,6 @@ bool FFmpegSource::session() {
     ic->flags |= AVFMT_FLAG_CUSTOM_IO;
     cfg_.format = "sdp";
     cfg_.options["sdp_flags"] = "custom_io";
-    cfg_.datagrams->clear();
   }
   const auto freeIo = [&] {
     for (auto** io : {&avio, &sdpIo})

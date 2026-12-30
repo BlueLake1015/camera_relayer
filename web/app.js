@@ -2,7 +2,7 @@ import { h, update, icon, state, toast, confirmDialog } from "./dom.js";
 import { Chart } from "./chart.js";
 
 const app = document.getElementById("app");
-const PROTOCOLS = { rtsp: "RTSP", rtsps: "RTSPS", rtmp: "RTMP", rtmps: "RTMPS", srt: "SRT", hls: "HLS", dash: "DASH", rtp: "RTP", http: "HTTP", https: "HTTPS", udp: "UDP" };
+const PROTOCOLS = { rtsp: "RTSP", rtsps: "RTSPS", rtmp: "RTMP", rtmps: "RTMPS", srt: "SRT", webrtc: "WebRTC", hls: "HLS", dash: "DASH", rtp: "RTP", http: "HTTP", https: "HTTPS", udp: "UDP" };
 
 // ---------------------------------------------------------------- server
 
@@ -241,6 +241,7 @@ async function camera(id) {
     if (c.outputs.rtsp) list.push(["RTSP" + s.toUpperCase(), `rtsp${s}://${host}:${p["rtsp" + s]}/live/${id}${q}`]);
     if (c.outputs.rtmp) list.push(["RTMP" + s.toUpperCase(), `rtmp${s}://${host}:${p["rtmp" + s]}/live/${id}${q}`]);
     if (c.outputs.srt) list.push(["SRT", `srt://${host}:${p.srt}?mode=caller&streamid=${encodeURIComponent(`live/${id}${q}`)}` + (c.security.encrypt ? `&passphrase=${pull?.keys?.current.srt_passphrase ?? "…"}` : "")]);
+    if (c.outputs.webrtc && p.webrtc) list.push(["WebRTC", `https://${host}:${p.https}/whep/${id}${q}`], ["Browser", `https://${host}:${p.https}/watch.html#camera=${id}${key && `&${key}`}`]);
     if (c.outputs.hls) list.push(["HLS", `https://${host}:${p.https}/hls/${id}/index.m3u8${q}`]);
     if (c.outputs.dash) list.push(["DASH", `https://${host}:${p.https}/dash/${id}/manifest.mpd${q}`]);
     return list;
@@ -273,7 +274,7 @@ async function camera(id) {
           !c.outputs.hls ? h("p", { class: "muted" }, "Switch on the HLS output to see the picture here.") : shown ? h("video", { "data-keep": "video", controls: true, muted: true, playsinline: true })
             : h("div", { class: "actions" }, h("button", { disabled: c.state !== "live", onclick: run(play) }, "Show picture"), h("span", { class: "muted small" }, "Uses the encrypted HLS stream.")),
           h("dl", {}, h("dt", {}, "Stream"), h("dd", {}, format(c) || "–"), c.converted && [h("dt", {}, "Video"), h("dd", {}, "Converted to H.264")],
-            c.audio_converted && [h("dt", {}, "Audio"), h("dd", {}, "Converted to AAC for RTMP, SRT, HLS and DASH")], h("dt", {}, "Received over"), h("dd", {}, PROTOCOLS[c.protocol] ?? c.protocol ?? "–"),
+            c.audio_converted && [h("dt", {}, "Audio"), h("dd", {}, "Converted to AAC for RTMP, SRT, HLS and DASH, for WebRTC to Opus if needed")], h("dt", {}, "Received over"), h("dd", {}, PROTOCOLS[c.protocol] ?? c.protocol ?? "–"),
             c.uptime_s > 0 && [h("dt", {}, "Live for"), h("dd", {}, duration(c.uptime_s))], c.dropped > 0 && [h("dt", {}, "Dropped packets"), h("dd", {}, String(c.dropped))])),
         h("section", { class: "card" }, h("h2", {}, "Protection"),
           h("dl", {}, h("dt", {}, "Encryption"), h("dd", {}, encryption(c)),
@@ -320,7 +321,7 @@ const newKey = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) 
 async function cameraForm(id) {
   const old = id ? await api("GET", `/api/cameras/${id}`) : null;
   const c = old ?? { id: "", name: "", enabled: true, input: { type: "pull", transport: "tcp", verify_tls: true, protocol: "srt", publish_key: "" },
-    security: { encrypt: true, rotate_seconds: 3600, sign: "relay", verify: "report", require_token: true }, outputs: { rtsp: true, rtmp: true, srt: true, hls: true, dash: true }, segment_seconds: 2, push: [] };
+    security: { encrypt: true, rotate_seconds: 3600, sign: "relay", verify: "report", require_token: true }, outputs: { rtsp: true, rtmp: true, srt: true, webrtc: true, hls: true, dash: true }, segment_seconds: 2, push: [] };
   const i = c.input, s = c.security;
   const type = select("type", i.type, { pull: "The relay connects to the camera", push: "The camera sends to the relay", rtp: "RTP packets from the network", relay: "Another camera relayer" }, { onchange: () => source() });
   const box = h("div", { class: "fields" }), error = h("p", { class: "formerror", role: "alert" });
@@ -328,17 +329,38 @@ async function cameraForm(id) {
   const publishKey = i.publish_key || newKey();
   let relayProtocol = i.protocol;
 
+  // ONVIF: cameras in the network, then the streams of the chosen one.
+  function finder() {
+    const list = h("div", { class: "checks" }), note = h("p", { class: "muted small", role: "status" });
+    const device = text("onvif_device", "", { placeholder: "192.168.1.20" }), user = text("onvif_user", ""), password = text("onvif_password", "", { type: "password", autocomplete: "off" });
+    const ask = async (what, path, body, show) => {
+      list.replaceChildren();
+      note.textContent = what;
+      try { show(await api("POST", path, body)); } catch (x) { note.textContent = x.message; }
+    };
+    const find = () => ask("Searching …", "/api/onvif/find", {}, (found) => {
+      note.textContent = found.length ? "Choose a camera, enter its user and password, and show its streams." : "No ONVIF cameras answer. They must be in the same network as the relay.";
+      list.replaceChildren(...found.map((f) => h("button", { type: "button", onclick: () => { device.value = f.url; user.focus(); } }, `${f.name || f.address} (${f.address})`)));
+    });
+    const streams = () => ask("Asking the camera …", "/api/onvif/streams", { device: device.value, user: user.value, password: password.value }, (r) => {
+      note.textContent = "Choose a stream.";
+      list.replaceChildren(...r.profiles.map((p) => h("button", { type: "button", onclick: () => { box.querySelector("[name=url]").value = p.url; note.textContent = "The address is filled in."; list.replaceChildren(); } }, `${p.name || p.token}: ${p.codec} ${p.width} × ${p.height}`)));
+    });
+    return h("details", { class: "field wide" }, h("summary", {}, "Find cameras (ONVIF)"), h("div", { class: "fields" }, field("Address of the camera", device), field("User", user), field("Password", password)),
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: find }, "Search in the network"), h("button", { type: "button", onclick: streams }, "Show streams")), note, list);
+  }
+
   function source() {
     const verify = check("verify_tls", i.verify_tls, "Check the certificate of the source. Many cameras have a certificate of their own: add it to the trusted certificates in the settings, or switch this off.");
     verify.classList.add("wide");
     if (type.value === "pull")
-      box.replaceChildren(field("Address of the camera", text("url", i.url, { required: true, placeholder: "rtsp://user:password@192.168.1.20/stream1" }), "RTSP(S), RTMP(S), SRT, HLS, DASH, HTTP (MJPEG, FLV, TS), or MPEG-TS over UDP and RTP.", true),
-        field("RTSP transport", select("transport", i.transport, { tcp: "TCP (reliable)", udp: "UDP" })), verify);
+      box.replaceChildren(field("Address of the camera", text("url", i.url, { required: true, placeholder: "rtsp://user:password@192.168.1.20/stream1" }), "RTSP(S), RTMP(S), SRT, HLS, DASH, HTTP (MJPEG, FLV, TS), MPEG-TS over UDP and RTP, or WebRTC with whep:// and wheps://, a token as wheps://:token@host/…", true),
+        finder(), field("RTSP transport", select("transport", i.transport, { tcp: "TCP (reliable)", udp: "UDP", multicast: "UDP multicast", http: "HTTP tunnel" }), "For the HTTP tunnel, the address needs the port for HTTP, often 80."), verify);
     else if (type.value === "push") {
       const key = text("publish_key", publishKey, { required: true, pattern: "[^ ,=&?\\/#]+", oninput: () => show() });
       const list = h("dl", {});
       const show = () => { const n = c.id || form?.elements.id.value || "camera"; update(list, [["RTMP", `rtmp://${host}:${status.ports.rtmp}/live/${n}?key=${key.value}`], ["RTMPS", `rtmps://${host}:${status.ports.rtmps}/live/${n}?key=${key.value}`],
-        ["RTSP", `rtsp://${host}:${status.ports.rtsp}/live/${n}?key=${key.value}`], ["RTSPS", `rtsps://${host}:${status.ports.rtsps}/live/${n}?key=${key.value}`], ["SRT", `srt://${host}:${status.ports.srt}?streamid=publish:live/${n}?key=${key.value}`]].map(([a, b]) => [h("dt", {}, a), h("dd", { class: "mono" }, b)]).flat()); };
+        ["RTSP", `rtsp://${host}:${status.ports.rtsp}/live/${n}?key=${key.value}`], ["RTSPS", `rtsps://${host}:${status.ports.rtsps}/live/${n}?key=${key.value}`], ["SRT", `srt://${host}:${status.ports.srt}?streamid=publish:live/${n}?key=${key.value}`], ["WebRTC", `https://${host}:${status.ports.https}/whip/${n}?key=${key.value}`]].map(([a, b]) => [h("dt", {}, a), h("dd", { class: "mono" }, b)]).flat()); };
       box.replaceChildren(field("Publish key", key, "Only a camera that knows this key can send."), field("SRT passphrase", text("publish_passphrase", i.publish_passphrase, { minlength: 10, maxlength: 79 }), "Optional, 10 to 79 characters. Encrypts the way from the camera to the relay."),
         h("div", { class: "field wide" }, h("strong", {}, "Enter one of these addresses in the camera"), list));
       box.show = show;
@@ -356,7 +378,7 @@ async function cameraForm(id) {
 
   const targets = h("div", { class: "field" });
   function addTarget(p) {
-    const el = h("div", { class: "target fields" }, field("Address", text("push_url", p.url, { required: true, placeholder: "rtmps://live.example/app/key" }), "rtmps, rtsps, srt or rtp. Unencrypted cameras can also use rtmp and rtsp.", true),
+    const el = h("div", { class: "target fields" }, field("Address", text("push_url", p.url, { required: true, placeholder: "rtmps://live.example/app/key" }), "rtmps, rtsps, srt, whips (WebRTC) or rtp. Unencrypted cameras can also use rtmp, rtsp and whip.", true),
       field("SRT passphrase", text("push_passphrase", p.passphrase)), field("SRT stream id", text("push_stream_id", p.stream_id)),
       h("div", { class: "checks wide" }, check("push_enabled", p.enabled ?? true, "Send"), check("push_verify", p.verify_tls ?? true, "Check the certificate"), h("button", { type: "button", class: "plain", onclick: () => el.remove() }, "Remove destination")));
     el.target = p;
@@ -371,7 +393,7 @@ async function cameraForm(id) {
       input: { ...i, type: type.value, url: get("url"), transport: get("transport") || "tcp", verify_tls: on("verify_tls"), publish_key: get("publish_key"), publish_passphrase: get("publish_passphrase"), sdp: get("sdp"),
         camera: get("camera"), token: get("token"), protocol: get("protocol") || "srt", rtp_port: Number(get("rtp_port")) || 0 },
       security: { encrypt: on("encrypt"), rotate_seconds: Math.round(Number(get("rotate")) * 60), sign: get("sign"), verify: get("verify"), require_token: on("require_token") },
-      outputs: Object.fromEntries(["rtsp", "rtmp", "srt", "hls", "dash"].map((p) => [p, on("out_" + p)])), segment_seconds: Number(get("segment")),
+      outputs: Object.fromEntries(["rtsp", "rtmp", "srt", "webrtc", "hls", "dash"].map((p) => [p, on("out_" + p)])), segment_seconds: Number(get("segment")),
       push: [...targets.children].map((t) => { const q = (n) => t.querySelector(`[name=${n}]`); return { id: t.target.id, url: q("push_url").value, passphrase: q("push_passphrase").value, stream_id: q("push_stream_id").value, enabled: q("push_enabled").checked, verify_tls: q("push_verify").checked }; }) };
     submit.disabled = true;
     try {
@@ -387,12 +409,12 @@ async function cameraForm(id) {
   form = h("form", { onsubmit: save },
     h("section", { class: "card" }, h("h2", {}, "Camera"), h("div", { class: "fields" }, field("Name", text("name", c.name, { required: true, maxlength: 100, placeholder: "Front gate" })),
       field("Id", text("id", c.id, { required: true, disabled: !!old, pattern: "[A-Za-z0-9_\\-]{1,40}", placeholder: "front-gate", oninput: () => box.show?.() }), "Part of the addresses. Letters, digits, - and _."), field("Source", type)), box, check("enabled", c.enabled, "Relay this camera")),
-    h("section", { class: "card" }, h("h2", {}, "Protection"), check("encrypt", s.encrypt, "Encrypt everything that leaves the relay (RTSPS, RTMPS, SRTP, SRT with AES-256, HLS with AES-128, DASH with Common Encryption). Unencrypted connections are refused."),
+    h("section", { class: "card" }, h("h2", {}, "Protection"), check("encrypt", s.encrypt, "Encrypt everything that leaves the relay (RTSPS, RTMPS, SRTP, WebRTC, SRT with AES-256, HLS with AES-128, DASH with Common Encryption). Unencrypted connections are refused."),
       check("require_token", s.require_token, "Receivers need an access token"),
       h("div", { class: "fields" }, field("Change the encryption key every (minutes)", text("rotate", s.rotate_seconds / 60, { type: "number", min: 0, max: 44640, step: "any", required: true }), "0: only by hand. Receivers are not interrupted."),
         field("Signature", select("sign", s.sign, { relay: "Sign with the key of this relay", keep: "Pass on the signature of the source", off: "Do not sign" }), "ONVIF Media Signing, part of the video itself."),
         field("Signature of the source", select("verify", s.verify, { report: "Check and report", require: "Relay only if it is valid", off: "Do not check" }), "Signers are recognised by the trusted certificates in the settings."))),
-    h("section", { class: "card" }, h("h2", {}, "Outputs"), h("div", { class: "checks" }, ["rtsp", "rtmp", "srt", "hls", "dash"].map((p) => check("out_" + p, c.outputs[p], PROTOCOLS[p]))),
+    h("section", { class: "card" }, h("h2", {}, "Outputs"), h("div", { class: "checks" }, ["rtsp", "rtmp", "srt", "webrtc", "hls", "dash"].map((p) => check("out_" + p, c.outputs[p], PROTOCOLS[p]))),
       h("div", { class: "fields" }, field("Segment length for HLS and DASH (seconds)", text("segment", c.segment_seconds, { type: "number", min: 0.5, max: 20, step: 0.5, required: true }), "Shorter means less delay. Segments end at keyframes of the camera."))),
     h("section", { class: "card" }, h("div", { class: "head" }, h("h2", { class: "grow" }, "Send to other servers"), h("button", { type: "button", onclick: () => addTarget({}) }, "Add destination")),
       h("p", { class: "muted small" }, "RTP is sent as SRTP if the camera is encrypted. The page of the camera then has the SDP file with the keys."), targets),
@@ -461,7 +483,7 @@ async function security() {
 async function settings() {
   const s = await api("GET", "/api/settings");
   const error = h("p", { class: "formerror", role: "alert" }), note = h("div", {});
-  const PORTS = { https: "Web page, HLS and DASH (HTTPS)", http: "Web page without encryption (HTTP)", rtsps: "RTSPS", rtsp: "RTSP", rtmps: "RTMPS", rtmp: "RTMP", srt: "SRT (UDP)" };
+  const PORTS = { https: "Web page, HLS and DASH (HTTPS)", http: "Web page without encryption (HTTP)", rtsps: "RTSPS", rtsp: "RTSP", rtmps: "RTMPS", rtmp: "RTMP", srt: "SRT (UDP)", webrtc: "WebRTC (UDP)" };
   const form = h("form", { "data-keep": "settings", onsubmit: async (e) => {
     e.preventDefault();
     const f = e.target.elements;

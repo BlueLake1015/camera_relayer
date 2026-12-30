@@ -1,5 +1,5 @@
 #pragma once
-// Input from another camera relayer. The key service of that relay ("/api/pull/<camera>") tells
+// Input from another camera relayer, or from any DASH server. The key service of that relay ("/api/pull/<camera>") tells
 // where the stream is and which keys are current and next, so its rotations are followed here
 // without interruption, whichever protocol is used in between.
 #include <atomic>
@@ -20,6 +20,7 @@ struct UpstreamConfig {
   std::string protocol;  // rtsp, rtmp, srt, hls, dash or rtp; the secure form if the camera is encrypted there
   bool verifyTls = true;
   int rtpPort = 0;       // rtp: our port, to which the other relay pushes
+  bool direct = false;   // dash: `url` is the manifest of any server, and there is no key service
 };
 
 class Upstream {
@@ -44,7 +45,10 @@ class Upstream {
   void hls();          // these run until an error, reported as std::runtime_error
   void dash();
   std::string bytes(const std::string& url);
-  void play(const std::vector<Part>& parts, const char* format);
+  // Packets of a file. Tracks that `info` does not have yet are added to it.
+  std::vector<vss::media::PacketPtr> demux(const Part& part, const std::string& format, bool video, bool audio, vss::media::StreamInfo& info);
+  void announce(const std::shared_ptr<vss::media::StreamInfo>& info);
+  void play(std::vector<vss::media::PacketPtr> packets);  // in order of time, at their speed
   bool pause(int ms);  // false when stopping
   void setState(const std::string& state, const std::string& error = {});
 
@@ -59,7 +63,7 @@ class Upstream {
   std::thread thread_;
 
   // Segment protocols
-  HttpGet media_, service_;
+  HttpClient media_, service_;
   std::mutex serviceMu_;
   std::shared_ptr<vss::hub::Stream> out_;
   vss::media::StreamInfoPtr info_;
