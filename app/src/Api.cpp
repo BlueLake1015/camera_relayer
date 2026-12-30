@@ -50,21 +50,24 @@ void Api::post(QObject* c, const QString& path, const QJsonObject& body, Done do
   const auto data = QJsonDocument(body).toJson(QJsonDocument::Compact);
   send(c, "POST", path, &data, std::move(done), std::move(fail));
 }
+void Api::postData(QObject* c, const QString& path, const QByteArray& data, const QByteArray& type, Done done, Fail fail) {
+  send(c, "POST", path, &data, std::move(done), std::move(fail), type);
+}
 void Api::put(QObject* c, const QString& path, const QJsonObject& body, Done done, Fail fail) {
   const auto data = QJsonDocument(body).toJson(QJsonDocument::Compact);
   send(c, "PUT", path, &data, std::move(done), std::move(fail));
 }
 
-void Api::send(QObject* context, const QByteArray& method, const QString& path, const QByteArray* body, Done done, Fail fail) {
+void Api::send(QObject* context, const QByteArray& method, const QString& path, const QByteArray* body, Done done, Fail fail, const QByteArray& type) {
   if (!net_) return;
   QUrl url = base_;
   const int query = path.indexOf('?');
   url.setPath(path.left(query));
   if (query >= 0) url.setQuery(path.mid(query + 1));
   QNetworkRequest request(url);
-  request.setTransferTimeout(15000);
+  request.setTransferTimeout(20000);
   request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
-  if (body) request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
+  if (body) request.setHeader(QNetworkRequest::ContentTypeHeader, type);
   if (!local()) {
     auto ssl = QSslConfiguration::defaultConfiguration();
     if (const auto root = trustedRoot(); !root.isNull()) ssl.addCaCertificate(root);

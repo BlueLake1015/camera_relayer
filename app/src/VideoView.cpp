@@ -1,6 +1,7 @@
 #include "VideoView.h"
 
 #include <QDateTime>
+#include <QKeyEvent>
 #include <QPainter>
 #include <QTemporaryFile>
 
@@ -19,6 +20,7 @@ VideoView::VideoView(QWidget* parent) : QWidget(parent) {
   setSizePolicy(policy);
   setMinimumSize(320, 180);
   setAttribute(Qt::WA_OpaquePaintEvent);
+  setFocusPolicy(Qt::ClickFocus);
   setAccessibleName(tr("Live picture"));
   initFFmpeg();
 }
@@ -28,6 +30,8 @@ VideoView::~VideoView() { stop(); }
 void VideoView::stop() {
   stop_ = true;
   if (thread_.joinable()) thread_.join();
+  speaker_.stop();
+  loudness_ = 0;
   ++generation_;  // messages of the thread that are still on the way are ignored
   QMutexLocker lock(&mutex_);
   image_ = {};
@@ -91,6 +95,49 @@ void VideoView::run(Stream stream) {
     AvPacketPtr packet(av_packet_alloc());
     FramePtr frame(av_frame_alloc());
     SwsContext* scaler = nullptr;
+    // Sound is only decoded while somebody wants to hear it.
+    const int a = av_find_best_stream(ic, AVMEDIA_TYPE_AUDIO, -1, v, nullptr, 0);
+    CodecCtxPtr hear;
+    std::unique_ptr<SwrContext, SwrDeleter> resampler;
+    bool deaf = false;
+    std::vector<int16_t> samples;
+    const auto play = [&] {
+      if (!sound_ || deaf) {
+        if (!sound_) deaf = false;
+        if (hear) speaker_.stop(), hear.reset(), resampler.reset(), loudness_ = 0;
+        return;
+      }
+      if (!hear) {
+        QString problem;
+        hear = openDecoder(ic->streams[a]->codecpar, ic->streams[a]->time_base, why, 1);
+        if (!hear) problem = QString::fromStdString(why);
+        if (!hear || !speaker_.start(&problem)) {
+          deaf = true;
+          hear.reset();
+          return later([this, problem] { emit soundFailed(problem); });
+        }
+      }
+      avcodec_send_packet(hear.get(), packet.get());
+      while (avcodec_receive_frame(hear.get(), frame.get()) >= 0) {
+        if (!resampler) {
+          SwrContext* s = nullptr;
+          const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+          if (swr_alloc_set_opts2(&s, &stereo, AV_SAMPLE_FMT_S16, 48000, &frame->ch_layout, static_cast<AVSampleFormat>(frame->format), frame->sample_rate, 0, nullptr) >= 0) swr_init(s);
+          resampler.reset(s);
+        }
+        const int most = resampler ? swr_get_out_samples(resampler.get(), frame->nb_samples) : 0;
+        samples.resize(static_cast<size_t>(std::max(0, most)) * 2);
+        auto* out = reinterpret_cast<uint8_t*>(samples.data());
+        const int n = most > 0 ? swr_convert(resampler.get(), &out, most, const_cast<const uint8_t**>(frame->extended_data), frame->nb_samples) : 0;
+        if (n > 0) {
+          speaker_.write(samples.data(), static_cast<size_t>(n));
+          int top = 0;
+          for (int i = 0; i < n * 2; ++i) top = std::max(top, std::abs(int{samples[static_cast<size_t>(i)]}));
+          loudness_ = top;
+        }
+        av_frame_unref(frame.get());
+      }
+    };
     extend();
     while (!stop_ && (rc = av_read_frame(ic, packet.get())) >= 0) {
       extend();
@@ -124,6 +171,7 @@ void VideoView::run(Stream stream) {
           av_frame_unref(frame.get());
         }
       }
+      if (a >= 0 && packet->stream_index == a) play();
       av_packet_unref(packet.get());
     }
     sws_freeContext(scaler);
@@ -131,6 +179,31 @@ void VideoView::run(Stream stream) {
   }
   avformat_close_input(&ic);
   if (!stop_) later([this, error] { emit ended(error); });
+}
+
+static bool steers(int key) {
+  return key == Qt::Key_Left || key == Qt::Key_Right || key == Qt::Key_Up || key == Qt::Key_Down || key == Qt::Key_Plus || key == Qt::Key_Minus;
+}
+
+void VideoView::keyPressEvent(QKeyEvent* e) {
+  if (!steers(e->key())) return QWidget::keyPressEvent(e);
+  if (e->isAutoRepeat()) return;
+  keys_.insert(e->key());
+  const auto axis = [&](int more, int less) { return int(keys_.contains(more)) - int(keys_.contains(less)); };
+  emit steered(axis(Qt::Key_Right, Qt::Key_Left), axis(Qt::Key_Up, Qt::Key_Down), axis(Qt::Key_Plus, Qt::Key_Minus));
+}
+
+void VideoView::keyReleaseEvent(QKeyEvent* e) {
+  if (!steers(e->key())) return QWidget::keyReleaseEvent(e);
+  if (e->isAutoRepeat() || !keys_.remove(e->key())) return;
+  const auto axis = [&](int more, int less) { return int(keys_.contains(more)) - int(keys_.contains(less)); };
+  emit steered(axis(Qt::Key_Right, Qt::Key_Left), axis(Qt::Key_Up, Qt::Key_Down), axis(Qt::Key_Plus, Qt::Key_Minus));
+}
+
+void VideoView::focusOutEvent(QFocusEvent*) {
+  if (!keys_.isEmpty()) emit steered(0, 0, 0);
+  keys_.clear();
+  update();
 }
 
 void VideoView::resizeEvent(QResizeEvent*) {
@@ -156,4 +229,8 @@ void VideoView::paintEvent(QPaintEvent*) {
   const QSize size = image.size().scaled(this->size(), Qt::KeepAspectRatio);
   p.setRenderHint(QPainter::SmoothPixmapTransform);
   p.drawImage(QRect(QPoint((width() - size.width()) / 2, (height() - size.height()) / 2), size), image);
+  if (hasFocus()) {
+    p.setPen(QPen(palette().color(QPalette::Highlight), 2));
+    p.drawRect(rect().adjusted(1, 1, -1, -1));
+  }
 }

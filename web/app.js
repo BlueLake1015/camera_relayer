@@ -275,6 +275,8 @@ async function camera(id) {
             : h("div", { class: "actions" }, h("button", { disabled: c.state !== "live", onclick: run(play) }, "Show picture"), h("span", { class: "muted small" }, "Uses the encrypted HLS stream.")),
           h("dl", {}, h("dt", {}, "Stream"), h("dd", {}, format(c) || "–"), c.converted && [h("dt", {}, "Video"), h("dd", {}, "Converted to H.264")],
             c.audio_converted && [h("dt", {}, "Audio"), h("dd", {}, "Converted to AAC for RTMP, SRT, HLS and DASH, for WebRTC to Opus if needed")], h("dt", {}, "Received over"), h("dd", {}, PROTOCOLS[c.protocol] ?? c.protocol ?? "–"),
+            (c.control?.events || c.control?.error) && [h("dt", {}, "Reports now"), h("dd", {}, c.control.error ? sentence(c.control.error) : c.control.active.map((a) => a.text).join(", ") || "Nothing")],
+            c.outputs.webrtc && [h("dt", {}, "Live"), h("dd", {}, h("a", { href: `/watch.html#camera=${id}`, target: "_blank", rel: "noopener" }, c.control?.ptz || c.control?.talk ? "Watch and control" : "Watch"))],
             c.uptime_s > 0 && [h("dt", {}, "Live for"), h("dd", {}, duration(c.uptime_s))], c.dropped > 0 && [h("dt", {}, "Dropped packets"), h("dd", {}, String(c.dropped))])),
         h("section", { class: "card" }, h("h2", {}, "Protection"),
           h("dl", {}, h("dt", {}, "Encryption"), h("dd", {}, encryption(c)),
@@ -321,8 +323,8 @@ const newKey = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) 
 async function cameraForm(id) {
   const old = id ? await api("GET", `/api/cameras/${id}`) : null;
   const c = old ?? { id: "", name: "", enabled: true, input: { type: "pull", transport: "tcp", verify_tls: true, protocol: "srt", publish_key: "" },
-    security: { encrypt: true, rotate_seconds: 3600, sign: "relay", verify: "report", require_token: true }, outputs: { rtsp: true, rtmp: true, srt: true, webrtc: true, hls: true, dash: true }, segment_seconds: 2, push: [] };
-  const i = c.input, s = c.security;
+    security: { encrypt: true, rotate_seconds: 3600, sign: "relay", verify: "report", require_token: true }, outputs: { rtsp: true, rtmp: true, srt: true, webrtc: true, hls: true, dash: true }, segment_seconds: 2, push: [], control: { url: "", user: "", password: "", profile: "", events: true, talk: true } };
+  const i = c.input, s = c.security, k = c.control;
   const type = select("type", i.type, { pull: "The relay connects to the camera", push: "The camera sends to the relay", rtp: "RTP packets from the network", relay: "Another camera relayer" }, { onchange: () => source() });
   const box = h("div", { class: "fields" }), error = h("p", { class: "formerror", role: "alert" });
   const host = status.public_host || location.hostname;
@@ -344,7 +346,7 @@ async function cameraForm(id) {
     });
     const streams = () => ask("Asking the camera …", "/api/onvif/streams", { device: device.value, user: user.value, password: password.value }, (r) => {
       note.textContent = "Choose a stream.";
-      list.replaceChildren(...r.profiles.map((p) => h("button", { type: "button", onclick: () => { box.querySelector("[name=url]").value = p.url; note.textContent = "The address is filled in."; list.replaceChildren(); } }, `${p.name || p.token}: ${p.codec} ${p.width} × ${p.height}`)));
+      list.replaceChildren(...r.profiles.map((p) => h("button", { type: "button", onclick: () => { box.querySelector("[name=url]").value = p.url; Object.entries({ onvif_url: r.url, onvif_login: user.value, onvif_secret: password.value }).forEach(([n, v]) => { form.elements[n].value = v; }); profile = p.token; note.textContent = "The address is filled in."; list.replaceChildren(); } }, `${p.name || p.token}: ${p.codec} ${p.width} × ${p.height}`)));
     });
     return h("details", { class: "field wide" }, h("summary", {}, "Find cameras (ONVIF)"), h("div", { class: "fields" }, field("Address of the camera", device), field("User", user), field("Password", password)),
       h("div", { class: "actions" }, h("button", { type: "button", onclick: find }, "Search in the network"), h("button", { type: "button", onclick: streams }, "Show streams")), note, list);
@@ -376,6 +378,7 @@ async function cameraForm(id) {
     }
   }
 
+  let profile = k.profile;
   const targets = h("div", { class: "field" });
   function addTarget(p) {
     const el = h("div", { class: "target fields" }, field("Address", text("push_url", p.url, { required: true, placeholder: "rtmps://live.example/app/key" }), "rtmps, rtsps, srt, whips (WebRTC) or rtp. Unencrypted cameras can also use rtmp, rtsp and whip.", true),
@@ -393,6 +396,7 @@ async function cameraForm(id) {
       input: { ...i, type: type.value, url: get("url"), transport: get("transport") || "tcp", verify_tls: on("verify_tls"), publish_key: get("publish_key"), publish_passphrase: get("publish_passphrase"), sdp: get("sdp"),
         camera: get("camera"), token: get("token"), protocol: get("protocol") || "srt", rtp_port: Number(get("rtp_port")) || 0 },
       security: { encrypt: on("encrypt"), rotate_seconds: Math.round(Number(get("rotate")) * 60), sign: get("sign"), verify: get("verify"), require_token: on("require_token") },
+      control: { url: get("onvif_url"), user: get("onvif_login"), password: get("onvif_secret"), profile, events: on("onvif_events"), talk: on("talk") },
       outputs: Object.fromEntries(["rtsp", "rtmp", "srt", "webrtc", "hls", "dash"].map((p) => [p, on("out_" + p)])), segment_seconds: Number(get("segment")),
       push: [...targets.children].map((t) => { const q = (n) => t.querySelector(`[name=${n}]`); return { id: t.target.id, url: q("push_url").value, passphrase: q("push_passphrase").value, stream_id: q("push_stream_id").value, enabled: q("push_enabled").checked, verify_tls: q("push_verify").checked }; }) };
     submit.disabled = true;
@@ -409,6 +413,10 @@ async function cameraForm(id) {
   form = h("form", { onsubmit: save },
     h("section", { class: "card" }, h("h2", {}, "Camera"), h("div", { class: "fields" }, field("Name", text("name", c.name, { required: true, maxlength: 100, placeholder: "Front gate" })),
       field("Id", text("id", c.id, { required: true, disabled: !!old, pattern: "[A-Za-z0-9_\\-]{1,40}", placeholder: "front-gate", oninput: () => box.show?.() }), "Part of the addresses. Letters, digits, - and _."), field("Source", type)), box, check("enabled", c.enabled, "Relay this camera")),
+    h("section", { class: "card" }, h("h2", {}, "Control"), h("p", { class: "muted small" }, "Moving the camera and what it reports, such as motion, go over ONVIF. For a camera of another relay, that relay does it."),
+      h("div", { class: "fields" }, field("ONVIF address", text("onvif_url", k.url, { placeholder: "192.168.1.20", oninput: () => { profile = ""; } }), "Empty without ONVIF."), field("User", text("onvif_login", k.user), "Empty: as in the address of the stream."),
+        field("Password", text("onvif_secret", k.password, { type: "password", autocomplete: "off" }))),
+      check("onvif_events", k.events, "Receive what the camera reports"), check("talk", k.talk, "Allow speaking through the camera, if it has a loudspeaker")),
     h("section", { class: "card" }, h("h2", {}, "Protection"), check("encrypt", s.encrypt, "Encrypt everything that leaves the relay (RTSPS, RTMPS, SRTP, WebRTC, SRT with AES-256, HLS with AES-128, DASH with Common Encryption). Unencrypted connections are refused."),
       check("require_token", s.require_token, "Receivers need an access token"),
       h("div", { class: "fields" }, field("Change the encryption key every (minutes)", text("rotate", s.rotate_seconds / 60, { type: "number", min: 0, max: 44640, step: "any", required: true }), "0: only by hand. Receivers are not interrupted."),
@@ -438,13 +446,13 @@ async function security() {
     e.preventDefault();
     const f = e.target.elements, days = Number(f.days.value);
     await run(async () => {
-      await api("POST", "/api/tokens", { name: f.name.value, cameras: [...f.cameras.selectedOptions].map((o) => o.value).filter(Boolean), expires: days ? Math.round(now() + days * 86400000) : 0 });
+      await api("POST", "/api/tokens", { name: f.name.value, cameras: [...f.cameras.selectedOptions].map((o) => o.value).filter(Boolean), expires: days ? Math.round(now() + days * 86400000) : 0, control: f.control.checked });
       e.target.reset();
       await reload();
     }, "Access token created")();
   } }, h("div", { class: "fields" }, field("Receiver", text("name", "", { required: true, maxlength: 100, placeholder: "Control room" })),
     field("Cameras", h("select", { name: "cameras" }, h("option", { value: "" }, "All cameras"), status.cameras.map((c) => h("option", { value: c.id }, c.name)))),
-    field("Valid for (days)", text("days", "", { type: "number", min: 1, max: 3650, placeholder: "Unlimited" }))), h("div", { class: "actions" }, h("button", { class: "primary" }, "Create token")));
+    field("Valid for (days)", text("days", "", { type: "number", min: 1, max: 3650, placeholder: "Unlimited" }))), check("control", false, "May move the cameras and speak through them"), h("div", { class: "actions" }, h("button", { class: "primary" }, "Create token")));
 
   const own = h("form", { "data-keep": "own", onsubmit: async (e) => {
     e.preventDefault();
@@ -456,8 +464,8 @@ async function security() {
     const { root, signing, server, history } = status.identity;
     update(app, frame(lostNotice(), h("h1", {}, "Keys and access"),
       h("section", { class: "card" }, h("h2", {}, "Access tokens"), h("p", { class: "muted" }, "Every receiver should have its own token, so that it can be removed alone."),
-        tokens.length > 0 && h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Receiver", "Cameras", "Token", "Valid until", ""].map((t) => h("th", {}, t)))),
-          h("tbody", {}, tokens.map((t) => h("tr", {}, h("td", {}, t.name), h("td", {}, t.cameras.length ? t.cameras.map((c) => status.cameras.find((x) => x.id === c)?.name ?? c).join(", ") : "All"), h("td", { class: "mono" }, t.secret),
+        tokens.length > 0 && h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Receiver", "Cameras", "Token", "Allowed", "Valid until", ""].map((t) => h("th", {}, t)))),
+          h("tbody", {}, tokens.map((t) => h("tr", {}, h("td", {}, t.name), h("td", {}, t.cameras.length ? t.cameras.map((c) => status.cameras.find((x) => x.id === c)?.name ?? c).join(", ") : "All"), h("td", { class: "mono" }, t.secret), h("td", {}, t.control ? "Watch and control" : "Watch"),
             h("td", {}, t.expires ? (t.expires < now() ? state("bad", "Expired") : day(t.expires)) : "Unlimited"), h("td", { class: "num" }, h("button", { class: "danger", "aria-label": `Remove the token of ${t.name}`, onclick: run(async () => {
               if (!(await confirmDialog(`Remove the token of ${t.name}?`, "It cannot connect again. Connections that are open now end when you revoke the key of the camera.", "Remove token", true))) return;
               await api("DELETE", `/api/tokens/${t.id}`); await reload();

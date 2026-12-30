@@ -57,6 +57,8 @@ struct Server::Session {
   std::shared_ptr<Viewer> viewer;
   std::shared_ptr<PacketQueue> packets;
   std::unique_ptr<vss::ingest::FFmpegSource> source;
+  std::function<void()> ended;  // sound only
+  std::function<bool()> over;
 };
 
 Server::Server(vss::hub::StreamHub& hub, std::string bind, int port) : hub_(hub), bind_(std::move(bind)), port_(port) {}
@@ -138,10 +140,33 @@ Server::Answer Server::play(const Offer& offer) {
   if (info->hasVideo() && std::none_of(tracks.begin(), tracks.end(), [&](auto& t) { return t.track == info->firstVideo(); }))
     return {406, std::string("the receiver cannot play the video of this camera (") + (info->tracks[info->firstVideo()].par->codec_id == AV_CODEC_ID_HEVC ? "H.265" : "H.264") + ")", ""};
   if (tracks.empty()) return {406, "the receiver cannot play this camera", ""};
-  Answer a{201, "", ""};
-  auto s = begin(offer, *remote, media, {}, &a.text);
+  std::string answer;
+  auto s = begin(offer, *remote, media, {}, &answer);
   s->viewer = std::make_shared<Viewer>(s->peer, info, tracks);
-  a.session = s->id;
+  return keep(std::move(s), std::move(answer));
+}
+
+// What we take of the formats that somebody wants to send. `used`: the same as they were offered.
+static std::vector<Media> take(const Sdp& remote, bool video, std::vector<Media>* used) {
+  std::vector<Media> media;
+  for (const auto& m : remote.media) {
+    Media& own = media.emplace_back(m);
+    own.used = false;
+    const bool isVideo = m.kind == "video";
+    const bool taken = std::any_of(used->begin(), used->end(), [&](auto& u) { return u.kind == m.kind; });
+    const Codec* c = ((isVideo && video) || m.kind == "audio") && !taken && m.used && m.direction != "recvonly" && m.direction != "inactive" ? choose(m) : nullptr;
+    if (!c) continue;
+    own.used = true;
+    own.direction = "recvonly";
+    own.codecs = {accepted(*c, isVideo)};
+    used->push_back(own);
+    used->back().codecs = {*c};
+  }
+  return media;
+}
+
+Server::Answer Server::keep(std::shared_ptr<Session> s, std::string answer) {
+  Answer a{201, std::move(answer), s->id};
   std::lock_guard lock(mu_);
   if (sessions_.size() >= kMaxSessions) return {503, "too many connections", ""};
   names_[s->peer->ufrag()] = s;
@@ -149,28 +174,48 @@ Server::Answer Server::play(const Offer& offer) {
   return a;
 }
 
+Server::Answer Server::listen(const Offer& offer, Sound sound, std::function<void()> ended) {
+  std::string err, answer;
+  const auto remote = Sdp::parse(offer.sdp, &err);
+  if (!remote) return {400, err, ""};
+  std::vector<Media> used;
+  const auto media = take(*remote, false, &used);
+  if (used.empty()) return {406, "no sound is offered in a format that the relay knows", ""};
+  struct State {
+    Codec codec;
+    Sound sound;
+    int last = -1;
+    std::atomic<bool> over{false};
+  };
+  auto state = std::make_shared<State>();
+  state->codec = used.front().codecs.front();
+  state->sound = std::move(sound);
+  auto s = begin(offer, *remote, media, [state](const uint8_t* d, size_t n) {
+    if (n < 13 || (d[1] >= 192 && d[1] <= 223) || (d[1] & 127) != state->codec.payload || state->over) return;
+    const int seq = d[2] << 8 | d[3];
+    if (state->last >= 0 && static_cast<int16_t>(seq - state->last) <= 0) return;  // too late
+    state->last = seq;
+    size_t at = 12 + 4 * size_t(d[0] & 15);
+    if (d[0] & 0x10 && at + 4 <= n) at += 4 + 4 * size_t(d[at + 2] << 8 | d[at + 3]);
+    if (at < n && !state->sound(state->codec, d + at, n - at)) state->over = true;
+  }, &answer);
+  s->peer->expect(used);
+  s->publish = true;
+  s->ended = std::move(ended);
+  s->over = [state] { return state->over.load(); };
+  return keep(std::move(s), std::move(answer));
+}
+
 Server::Answer Server::publish(const Offer& offer) {
   std::string err;
   const auto remote = Sdp::parse(offer.sdp, &err);
   if (!remote) return {400, err, ""};
-  std::vector<Media> media, used;
-  for (const auto& m : remote->media) {
-    Media& own = media.emplace_back(m);
-    own.used = false;
-    const bool video = m.kind == "video";
-    const bool taken = std::any_of(used.begin(), used.end(), [&](auto& u) { return u.kind == m.kind; });
-    const Codec* c = (video || m.kind == "audio") && !taken && m.used && m.direction != "recvonly" && m.direction != "inactive" ? choose(m) : nullptr;
-    if (!c) continue;
-    own.used = true;
-    own.direction = "recvonly";
-    own.codecs = {accepted(*c, video)};
-    used.push_back(own);
-    used.back().codecs = {*c};
-  }
+  std::vector<Media> used;
+  const auto media = take(*remote, true, &used);
   if (used.empty()) return {406, "the camera offers no format that the relay knows", ""};
   auto packets = std::make_shared<PacketQueue>();
-  Answer a{201, "", ""};
-  auto s = begin(offer, *remote, media, [packets](const uint8_t* d, size_t n) { packets->push(d, n); }, &a.text);
+  std::string answer;
+  auto s = begin(offer, *remote, media, [packets](const uint8_t* d, size_t n) { packets->push(d, n); }, &answer);
   s->peer->expect(used);
   s->publish = true;
   s->packets = packets;
@@ -186,12 +231,7 @@ Server::Answer Server::publish(const Offer& offer) {
   c.sdp = plainSdp(used);
   c.options = {{"analyzeduration", 1500000}, {"max_delay", 300000}};
   s->source = std::make_unique<vss::ingest::FFmpegSource>(hub_, c);
-  a.session = s->id;
-  std::lock_guard lock(mu_);
-  if (sessions_.size() >= kMaxSessions) return {503, "too many connections", ""};
-  names_[s->peer->ufrag()] = s;
-  sessions_[s->id] = std::move(s);
-  return a;
+  return keep(std::move(s), std::move(answer));
 }
 
 bool Server::end(const std::string& session) {
@@ -273,11 +313,12 @@ void Server::careLoop() {
         if (s->viewer) {
           s->viewer->startWorker();
           hub_.subscribe(s->stream, s->viewer);
-        } else {
+        } else if (s->source) {
           s->source->setOnExit([peer = s->peer](auto*) { peer->close("replaced or stopped"); });
           s->source->start();
         }
       }
+      if (s->over && s->over()) s->peer->close("the camera does not listen any more");
       if (state != Peer::State::Closed && !last) continue;
       const auto why = s->peer->error();
       LOGI("webrtc", "[{}] {} {} ended{}", s->stream, s->publish ? "camera" : "receiver", s->remote, why.empty() ? "" : ": " + why);
@@ -286,6 +327,7 @@ void Server::careLoop() {
         s->viewer->stopWorker();
       }
       if (s->source && s->running) s->source->stop();
+      if (s->ended) s->ended();
       std::lock_guard lock(mu_);
       names_.erase(s->peer->ufrag());
       sessions_.erase(s->id);

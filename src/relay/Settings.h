@@ -38,6 +38,12 @@ struct Camera {
   std::string sign = "relay";     // relay, keep, off
   std::string verify = "report";  // report, require, off
 
+  // ONVIF, for moving the camera and for what it reports. Without user and password those of the
+  // stream address are used.
+  std::string onvifUrl, onvifUser, onvifPassword, onvifProfile;
+  bool onvifEvents = true;
+  bool talk = true;  // speaking through the camera, if it can do that
+
   bool requireToken = true;
   std::map<std::string, bool> outputs = {{"rtsp", true}, {"rtmp", true}, {"srt", true}, {"hls", true}, {"dash", true}, {"webrtc", true}};
   double segmentSeconds = 2;
@@ -55,6 +61,7 @@ struct AccessToken {
   std::string id, name, secret;
   std::vector<std::string> cameras;  // empty: all
   int64_t createdMs = 0, expiresMs = 0;
+  bool control = false;  // may move the cameras and speak through them
   bool allows(const std::string& camera, int64_t now) const;
   json toJson() const;
 };
@@ -88,7 +95,7 @@ class Settings {
   void setServer(Server s);
   void putCamera(Camera c);
   void removeCamera(const std::string& id);
-  AccessToken addToken(const std::string& name, std::vector<std::string> cameras, int64_t expiresMs);
+  AccessToken addToken(const std::string& name, std::vector<std::string> cameras, int64_t expiresMs, bool control);
   bool removeToken(const std::string& id);
   bool checkPassword(const std::string& password) const;
   bool hasPassword() const;

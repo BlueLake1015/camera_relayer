@@ -20,6 +20,8 @@ remote 'if not exist C:\camera-relayer\deps mkdir C:\camera-relayer\deps'
 if ! remote 'if exist C:\camera-relayer\deps\windows-x64\BUILDINFO.txt (exit 0) else (exit 1)'; then
   tar -C deps -czf - windows-x64 | remote 'tar -xzf - -C C:/camera-relayer/deps'
 fi
+# Files that were moved or deleted here must not stay there and be compiled.
+remote 'for %d in (app cmake deploy docs engine scripts src tests third_party web) do @if exist C:\camera-relayer\%d rmdir /s /q C:\camera-relayer\%d'
 tar -czf - --exclude=./.git --exclude='./build*' --exclude=./deps --exclude=./dist --exclude=__pycache__ . | remote 'tar -xzf - -C C:/camera-relayer'
 remote "powershell -NoProfile -ExecutionPolicy Bypass -File C:/camera-relayer/scripts/build_windows.ps1 $*"
 case " $* " in *" -Package "*)

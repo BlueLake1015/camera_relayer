@@ -6,6 +6,7 @@
 #include <functional>
 #include <thread>
 
+#include "control/Voice.h"
 #include "hub/StreamHub.h"
 #include "ingest/Source.h"
 #include "net/Socket.h"
@@ -48,6 +49,9 @@ class Relay {
   void changePassword(const std::string& password);
   void event(const std::string& level, const std::string& camera, const std::string& text);
   json findCameras() const;  // ONVIF, takes about two seconds
+  // onvif::probe() with {"device","user","password","verify_tls"}, or with "camera", "control" and "input" as
+  // in the configuration of a camera, where passwords may be masked.
+  json askCamera(const json& j) const;
 
   // ---- monitoring
   json status() const;
@@ -70,6 +74,15 @@ class Relay {
   webrtc::Server::Answer webrtcPlay(const std::string& camera, const std::string& sdp, const std::string& token, bool admin, const std::string& remote, std::vector<std::string> hosts);
   webrtc::Server::Answer webrtcPublish(const std::string& camera, const std::string& sdp, const std::string& key, const std::string& remote, std::vector<std::string> hosts);
   bool webrtcEnd(const std::string& session);
+
+  // ---- moving cameras, their events, speaking through them
+  std::shared_ptr<CameraControl> control(const std::string& camera) const;  // null: unknown or switched off
+  // Who wants something of a camera: "" if the token does not allow control.
+  std::string mayControl(const std::string& camera, const std::string& token) const;
+  std::string speak(const std::string& camera, const std::string& who);  // Voice::begin()
+  std::shared_ptr<Voice> voice(const std::string& camera) const;
+  webrtc::Server::Answer webrtcSpeak(const std::string& camera, const std::string& sdp, const std::string& who, const std::string& remote, std::vector<std::string> hosts);
+
   // HLS and DASH players make single requests; they count as connected for a while.
   void countHttp(const std::string& camera, const std::string& protocol, const std::string& remote, size_t bytes);
 
@@ -102,6 +115,7 @@ class Relay {
   void writeTrust();
   vss::hub::AuthResult authorize(const vss::hub::AuthRequest& r) const;
   vss::srt::SrtKey srtKey(const std::string& stream, bool publish, const std::map<std::string, std::string>& params) const;
+  std::shared_ptr<CameraControl> makeControl(const Camera& c) const;
   void saveKeys(const Runtime& r) const;
   void newKeys(Runtime& r, bool revoke, const char* why);
   void loop();

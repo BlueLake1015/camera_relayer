@@ -17,6 +17,7 @@ class FindDialog : public QDialog {
   // After it was accepted
   QString url() const { return url_; }    // with user and password
   QString name() const { return name_; }  // of the camera
+  QJsonObject control() const { return control_; }  // "url", "user", "password" and "profile" of ONVIF
 
  private:
   void search();
@@ -30,4 +31,5 @@ class FindDialog : public QDialog {
   QPushButton *search_, *load_, *use_;
   QLabel *state_, *error_;
   QString url_, name_, found_;
+  QJsonObject control_;
 };

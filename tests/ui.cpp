@@ -1,6 +1,7 @@
 // Uses the Qt interface against a real relay with a live camera, like a person would:
 //   relay_ui_test <http address> <https address> <password> <folder for pictures> <user> <password of an ONVIF camera>
 //   relay_ui_test --first-start
+#include <QAbstractButton>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -14,12 +15,15 @@
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTest>
 #include <QTimer>
 #include <iostream>
 
+#include "Audio.h"
 #include "Common.h"
+#include "ControlPanel.h"
 #include "Dialogs.h"
 #include "FindDialog.h"
 #include "MainWindow.h"
@@ -108,6 +112,7 @@ int main(int argc, char** argv) {
   const QString password = argv[3];
   const QDir pictures(argv[4]);
   Theme::apply(app, Theme::Mode::Light);
+  Audio::simulated = true;
   MainWindow w;
   w.resize(1280, 900);
   w.show();
@@ -123,7 +128,7 @@ int main(int argc, char** argv) {
       check(false, "message: " + m->text());
       m->buttons().first()->click();
     }
-    if (++seconds < 100) return;
+    if (++seconds < 120) return;
     auto* now = QApplication::activeModalWidget();
     check(false, "takes too long" + (now ? ", open dialog: " + now->windowTitle() : QString()));
     _Exit(1);
@@ -169,11 +174,64 @@ int main(int argc, char** argv) {
   });
   click(d, "Find cameras …");
   const auto address = d->findChild<QLineEdit*>("url")->text();
-  check(address.startsWith("rtsp://" + user + ":") && address.endsWith("/live/found") && d->findChild<QLineEdit*>("name")->text() == "Yard Cam" && d->id() == "yard-cam", "address and name are filled in: " + d->id());
+  check(address.startsWith("rtsp://" + user + ":") && address.endsWith("/live/feed") && d->findChild<QLineEdit*>("name")->text() == "Yard Cam" && d->id() == "yard-cam", "address and name are filled in: " + d->id());
   QTest::qWait(100);
   d->grab().save(pictures.filePath("2-found.png"));
-  d->reject();
-  until([&] { return w.findChild<CameraDialog*>() == nullptr; });
+  auto* controlUrl = d->findChild<QLineEdit*>("controlUrl");
+  check(controlUrl->text().startsWith("http://127.0.0.1:"), "the ONVIF address for the control is filled in: " + controlUrl->text());
+  d->findChild<QTabWidget*>()->setCurrentIndex(1);
+  click(d, "Check");
+  auto* checked = d->findChild<QLabel*>("controlChecked");
+  const bool asked = until([&] { return checked->text().contains("can be moved"); });
+  check(asked, "the camera is asked: " + checked->text());
+  d->grab().save(pictures.filePath("2-control.png"));
+  QTest::mouseClick(d->findChild<QPushButton*>("save"), Qt::LeftButton);
+
+  // ---- control it
+  auto* page = w.cameraPage();
+  auto* panel = page->control();
+  check(until([&] { return page->id() == "yard-cam" && panel->isVisible() && button(panel, "Hold to speak") && button(panel, "Go there") && button(panel, "Go there")->isEnabled(); }, 20000), "this camera can be moved, and one can speak through it");
+  check(until([&] { return page->video()->frames() > 20; }, 15000), "its picture is there");
+  auto* right = button(panel, "▶");
+  QTest::mousePress(right, Qt::LeftButton);
+  QTest::qWait(1500);
+  picture("3-control");
+  QTest::mouseRelease(right, Qt::LeftButton);
+  QTest::qWait(300);
+  page->video()->setFocus();
+  QTest::keyPress(page->video(), Qt::Key_Plus);
+  QTest::qWait(200);
+  QTest::keyRelease(page->video(), Qt::Key_Plus);
+  QTest::qWait(200);
+  auto* preset = panel->findChildren<QComboBox*>().last();
+  for (auto* c : panel->findChildren<QComboBox*>())
+    if (c->findText("Car park") >= 0) preset = c;
+  preset->setCurrentText("Car park");
+  click(panel, "Go there");
+  check(page->video()->loudness() == 0, "no sound without being asked");
+  click(panel, "Sound");
+  const bool loud = until([&] { return page->video()->loudness() > 1000; }, 5000);
+  check(loud, QStringLiteral("sound of the camera: %1").arg(page->video()->loudness()));
+  auto* speak = panel->findChild<QPushButton*>("speak");
+  QTest::mousePress(speak, Qt::LeftButton);
+  check(until([&] { return speak->text() == "Speak now"; }), "the camera listens");
+  QTest::qWait(2000);
+  picture("3-speaking");
+  QTest::mouseRelease(speak, Qt::LeftButton);
+  check(until([&] { return speak->text() == "Hold to speak"; }), "the conversation ends when the button is released");
+  std::cout << "REPORT" << std::endl;  // the script lets the camera report motion now
+  check(until([&] { return shows(page, "Motion"); }), "what the camera reports is shown");
+  check(until([&] {
+    for (auto* t : page->findChildren<QTableWidget*>())
+      for (int i = 0; i < t->rowCount(); ++i)
+        if (t->columnCount() == 2 && t->item(i, 1)->text() == "Motion begins") return true;
+    return false;
+  }), "and is in the list of events");
+  picture("3-motion");
+  answer("Remove camera");
+  click(page, "Remove");
+  until([&] { return w.relay().status["cameras"].toArray().isEmpty(); });
+  std::cout << "CONTROLLED" << std::endl;
 
   // ---- add a camera with the dialog
   click(&w, "Add camera");
@@ -225,11 +283,12 @@ int main(int argc, char** argv) {
     auto* t = QApplication::activeModalWidget();
     if (!check(t != nullptr, "dialog for a token")) return;
     t->findChild<QLineEdit*>()->setText("Control room");
+    t->findChild<QCheckBox*>("mayControl")->setChecked(true);
     button(t, "Create token")->click();
   });
   click(&w, "Create token …");
   auto* tokens = w.findChildren<SecurityPage*>().first()->findChildren<QTableWidget*>().first();
-  check(until([&] { return tokens->rowCount() == 1 && tokens->item(0, 0)->text() == "Control room"; }), "access token created");
+  check(until([&] { return tokens->rowCount() == 1 && tokens->item(0, 0)->text() == "Control room" && tokens->item(0, 3)->text() == "Watch and control"; }), "access token created");
   picture("4-security");
   w.open("camera:gate");
   check(until([&] {

@@ -186,6 +186,54 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
   showSource();
   tabs_->addTab(camPage, tr("Camera"));
 
+  // ---- control
+  auto* controlPage = new QWidget;
+  auto* cv = new QVBoxLayout(controlPage);
+  cv->setContentsMargins(0, 0, 0, 0);
+  ownControl_ = new QWidget;
+  f = form(ownControl_);
+  const auto con = old_["control"].toObject();
+  f->addRow(newHint(tr("Moving the camera and what it reports, such as motion, go over ONVIF. Find cameras fills this in.")));
+  onvifUrl_ = new QLineEdit(con["url"].toString());
+  onvifUrl_->setPlaceholderText(tr("192.168.1.20, empty without ONVIF"));
+  onvifUrl_->setObjectName("controlUrl");
+  onvifUser_ = new QLineEdit(con["user"].toString());
+  onvifUser_->setPlaceholderText(tr("As in the address of the stream"));
+  onvifPassword_ = new QLineEdit(con["password"].toString());
+  onvifPassword_->setEchoMode(QLineEdit::Password);
+  profile_ = con["profile"].toString();
+  connect(onvifUrl_, &QLineEdit::textEdited, this, [this] { profile_.clear(); });
+  onvifEvents_ = check(tr("Receive what the camera reports"), con["events"].toBool(true));
+  talk_ = check(tr("Allow speaking through the camera, if it has a loudspeaker"), con["talk"].toBool(true));
+  check_ = new QPushButton(tr("Check"));
+  check_->setAutoDefault(false);
+  connect(check_, &QPushButton::clicked, this, &CameraDialog::checkControl);
+  checked_ = newHint(QString());
+  checked_->setObjectName("controlChecked");
+  f->addRow(tr("ONVIF &address"), onvifUrl_);
+  f->addRow(tr("&User"), onvifUser_);
+  f->addRow(tr("&Password"), onvifPassword_);
+  f->addRow("", check_);
+  f->itemAt(f->rowCount() - 1, QFormLayout::FieldRole)->setAlignment(Qt::AlignLeft);
+  f->addRow("", checked_);
+  f->addRow(onvifEvents_);
+  f->addRow(talk_);
+  f->addRow(newHint(tr("Sound goes to the camera over its RTSP address. Whoever only has an access token needs one that allows control.")));
+  otherControl_ = new QWidget;
+  f = form(otherControl_);
+  f->addRow(newHint(tr("The other relay controls this camera. Its access token must allow that.")));
+  cv->addWidget(ownControl_);
+  cv->addWidget(otherControl_);
+  cv->addStretch();
+  tabs_->addTab(controlPage, tr("Control"));
+  const auto whoControls = [this] {
+    const bool other = type_->currentData() == "relay";
+    ownControl_->setVisible(!other);
+    otherControl_->setVisible(other);
+  };
+  connect(type_, &QComboBox::currentIndexChanged, this, whoControls);
+  whoControls();
+
   // ---- protection
   auto* protectPage = new QWidget;
   f = form(protectPage);
@@ -287,10 +335,32 @@ void CameraDialog::find() {
   if (d.exec() != QDialog::Accepted) return;
   url_->setText(d.url());
   url_->setCursorPosition(0);
+  const auto con = d.control();
+  onvifUrl_->setText(con["url"].toString());
+  onvifUser_->setText(con["user"].toString());
+  onvifPassword_->setText(con["password"].toString());
+  profile_ = con["profile"].toString();
   if (name_->text().trimmed().isEmpty()) {
     name_->setText(d.name());
     emit name_->textEdited(d.name());  // the id follows
   }
+}
+
+void CameraDialog::checkControl() {
+  if (onvifUrl_->text().trimmed().isEmpty()) return checked_->setText(tr("Enter the address of the camera."));
+  check_->setEnabled(false);
+  checked_->setText(tr("Asking the camera …"));
+  const auto v = values();
+  api_.post(this, "/api/onvif/streams", {{"camera", id()}, {"control", v["control"]}, {"input", v["input"]}}, [this](const QJsonValue& a) {
+    check_->setEnabled(true);
+    bool moves = false;
+    for (const QJsonValue p : a["profiles"].toArray()) moves |= p["ptz"].toBool();
+    const auto model = QStringLiteral("%1 %2").arg(a["device"]["manufacturer"].toString(), a["device"]["model"].toString()).simplified();
+    checked_->setText(moves ? tr("%1 answers and can be moved.").arg(model) : tr("%1 answers. It cannot be moved.").arg(model));
+  }, [this](const QString& e) {
+    check_->setEnabled(true);
+    checked_->setText(e);
+  });
 }
 
 void CameraDialog::addTarget(const QJsonObject& t) {
@@ -342,6 +412,8 @@ QJsonObject CameraDialog::values() const {
                                 {"rtp_port", rtpPort_->value()}}},
           {"security", QJsonObject{{"encrypt", encrypt_->isChecked()}, {"rotate_seconds", qRound(rotate_->value() * 60)}, {"sign", sign_->currentData().toString()},
                                    {"verify", verify_->currentData().toString()}, {"require_token", requireToken_->isChecked()}}},
+          {"control", QJsonObject{{"url", onvifUrl_->text().trimmed()}, {"user", onvifUser_->text().trimmed()}, {"password", onvifPassword_->text()}, {"profile", profile_},
+                                  {"events", onvifEvents_->isChecked()}, {"talk", talk_->isChecked()}}},
           {"outputs", out},
           {"segment_seconds", segment_->value()},
           {"push", push}};

@@ -116,6 +116,33 @@ H.264 and H.265 are passed on as they are. Other video (MJPEG, MPEG-4 Part 2, AV
 converted to H.264. Audio is passed on unchanged over RTSP and RTP. WebRTC gets Opus or G.711, the
 other protocols AAC; what does not fit is converted.
 
+## Control
+
+Below the live picture are the controls for what a camera can do:
+
+- **Moving** over ONVIF: directions, zoom, home and saved positions, also with the arrow keys, `+`
+  and `-` after a click on the picture. The relay stops the camera after 2.5 seconds if the program
+  that moves it is not heard any more.
+- **What the camera reports** over ONVIF, such as motion, tampering, digital inputs or crossed
+  lines, is shown with the camera and in its events.
+- **Sound and speaking**: hear the camera, and hold **Hold to speak** to speak through it. Sound goes
+  to the camera over its RTSP address (ONVIF Profile T, "backchannel") as G.711 or AAC. One person at
+  a time; the events say who. The sound of the camera is silent meanwhile, against echoes.
+
+**Find cameras** fills in what is needed. For other cameras it is on the page **Control** of the camera's
+settings; **Check** there asks the camera.
+
+An access token only allows watching, unless **May move the cameras and speak through them** was chosen
+for it. With such a token the page for browsers has the same controls, and another camera relayer
+passes them on. Programs use, with the token as bearer token:
+
+| | |
+|---|---|
+| `GET /control/<camera>?after=<id>&wait=<seconds>` | State and events after the one with this number; waits up to 20 seconds for one. Also with a token that only allows watching |
+| `POST /control/<camera>` | `{"action":"move","x":0.5,"y":0,"zoom":0}` (-1 to 1, repeat it every second), `stop`, `home`, `goto` or `delete` with `preset`, `save` with `name` |
+| `POST /control/<camera>/talk` | Begins speaking, answers with `session`. Then G.711 with 8 kHz as `audio/PCMA` or `audio/PCMU` to `.../talk/<session>`, `DELETE` ends it |
+| `POST /speak/<camera>` | The same with WebRTC, as in WHIP |
+
 ## Receivers
 
 **In a browser**, without any program and with much less delay than HLS or DASH: open the address
@@ -154,8 +181,10 @@ addresses in the playlist, Clear Key licenses at `/dash/<camera>/license`.
 - WebRTC needs UDP port 8189 of the relay to be reachable, directly or by port forwarding with the
   outer address as **Public host name**. STUN and TURN servers are not used.
 - DASH from other servers must not be encrypted, and must be divided into segments.
-- Of ONVIF only the search, the stream addresses and the signatures are used: no camera movement, no
-  events, no analytics data.
+- ONVIF: events are fetched from the camera (pull point). Object positions and other analytics data in
+  the stream are not passed on, and the relay is not an ONVIF camera itself for video management
+  systems.
+- Browsers only allow the microphone on pages with a trusted certificate.
 - The relay listens on IPv4.
 
 ## Files
@@ -216,7 +245,8 @@ The tests need Python 3 and take about a minute:
 | `e2e_inputs` | Unencrypted sources, refused access, revoked keys, restart |
 | `e2e_cameras` | 26 simulated cameras: RTSP over UDP, multicast and HTTP, digest logins, MJPEG, FLV and TS over HTTP, UDP, SRT, HLS, DASH of another server in four forms, ONVIF |
 | `e2e_webrtc` | WHIP from FFmpeg, WHIP and WHEP between relays, also with 3 % of the packets lost, signatures and sound afterwards, keys, refusals |
-| `e2e_ui` | The interface, used like by a person: first start, cameras, live picture, keys, tokens, settings, connection over HTTPS |
+| `e2e_control` | A simulated camera is moved, reports events and hears a tone, directly, over WebRTC and through two relays; rights |
+| `e2e_ui` | The interface, used like by a person: first start, search, control, speaking, cameras, live picture, keys, tokens, settings, connection over HTTPS |
 
 ## Source map
 
@@ -226,12 +256,14 @@ The tests need Python 3 and take about a minute:
 | [src/relay/SecureStage.cpp](src/relay/SecureStage.cpp) | From the camera to signed video in one form |
 | [src/relay/Packager.cpp](src/relay/Packager.cpp) | HLS and DASH with changing keys |
 | [src/relay/Upstream.cpp](src/relay/Upstream.cpp), [PushOutput.cpp](src/relay/PushOutput.cpp), [Rtp.cpp](src/relay/Rtp.cpp) | Input from another relay, output to other servers, SRTP |
-| [src/relay/Dash.cpp](src/relay/Dash.cpp), [Onvif.cpp](src/relay/Onvif.cpp) | DASH manifests of other servers, search for ONVIF cameras |
+| [src/relay/Dash.cpp](src/relay/Dash.cpp) | DASH manifests of other servers |
+| [src/control/](src/control) | [Control.cpp](src/control/Control.cpp) moves a camera and receives its events, [Backchannel.cpp](src/control/Backchannel.cpp) brings sound to it, [Voice.cpp](src/control/Voice.cpp) somebody who speaks, [Remote.cpp](src/control/Remote.cpp) the same through another relay, [Onvif.cpp](src/control/Onvif.cpp) search for cameras |
 | [src/webrtc/](src/webrtc) | WebRTC: [Peer.cpp](src/webrtc/Peer.cpp) is one connection (ICE, DTLS, SRTP, lost packets), [Server.cpp](src/webrtc/Server.cpp) WHIP and WHEP for others, [Client.cpp](src/webrtc/Client.cpp) the same towards other servers |
 | [src/security/](src/security) | Key intervals, certificates, ONVIF signatures, SRTP, encryption of the files |
 | [src/http/WebServer.cpp](src/http/WebServer.cpp) | Interface for programs, HLS and DASH delivery, keys for receivers |
 | [app/src/MainWindow.cpp](app/src/MainWindow.cpp), [Pages.cpp](app/src/Pages.cpp), [Dialogs.cpp](app/src/Dialogs.cpp) | The Qt interface |
+| [app/src/ControlPanel.cpp](app/src/ControlPanel.cpp), [Audio.cpp](app/src/Audio.cpp) | Controls below the picture, loudspeaker and microphone |
 | [app/src/Api.cpp](app/src/Api.cpp), [VideoView.cpp](app/src/VideoView.cpp) | Its connection to the relay and the live picture |
-| [web/](web) | The same functions for a browser (plain JavaScript, no build step). `watch.html` is the live picture alone |
+| [web/](web) | The same functions for a browser (plain JavaScript, no build step). `watch.html` is the live picture with the controls |
 | [engine/](engine) | Stream hub and the RTMP, RTSP and SRT servers, taken from the MSP server and extended with TLS and changing keys |
 | [third_party/](third_party) | [Licences](THIRD_PARTY_LICENSES.md) |

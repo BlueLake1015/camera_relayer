@@ -352,7 +352,23 @@ std::shared_ptr<ssl_ctx_st> TlsContext::current() const {
 
 // SSL objects allow one call at a time, but one thread reads a connection while another one
 // writes. The socket is therefore non-blocking and all waiting happens outside of the lock.
-bool TcpSocket::startTls(ssl_ctx_st* ctx, int timeoutMs, std::string* err) {
+bool TcpSocket::startTls(ssl_ctx_st* ctx, int timeoutMs, std::string* err) { return handshake(ctx, true, "", timeoutMs, err); }
+
+bool TcpSocket::connectTls(const std::string& host, const std::string& caFile, int timeoutMs, std::string* err) {
+  std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+  if (!ctx) return false;
+  SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION);
+  if (!caFile.empty()) {
+    if (SSL_CTX_load_verify_locations(ctx.get(), caFile.c_str(), nullptr) != 1) {
+      if (err) *err = "cannot read the trusted certificates";
+      return false;
+    }
+    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+  }
+  return handshake(ctx.get(), false, host, timeoutMs, err);
+}
+
+bool TcpSocket::handshake(ssl_ctx_st* ctx, bool server, const std::string& host, int timeoutMs, std::string* err) {
 #ifdef _WIN32
   u_long nb = 1;
   ioctlsocket(fd_, FIONBIO, &nb);
@@ -362,10 +378,16 @@ bool TcpSocket::startTls(ssl_ctx_st* ctx, int timeoutMs, std::string* err) {
   secure_ = true;
   ssl_ = SSL_new(ctx);
   SSL_set_fd(ssl_, static_cast<int>(fd_.load()));
+  if (!server) {
+    in6_addr address;
+    const bool literal = inet_pton(AF_INET, host.c_str(), &address) == 1 || inet_pton(AF_INET6, host.c_str(), &address) == 1;
+    if (literal) X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_), host.c_str());
+    else SSL_set1_host(ssl_, host.c_str()), SSL_set_tlsext_host_name(ssl_, host.c_str());
+  }
   const int64_t deadline = util::steadyMs() + timeoutMs;
   for (;;) {
     ERR_clear_error();
-    const int r = SSL_accept(ssl_);
+    const int r = server ? SSL_accept(ssl_) : SSL_connect(ssl_);
     if (r == 1) return true;
     const int e = SSL_get_error(ssl_, r);
     const auto left = static_cast<int>(deadline - util::steadyMs());

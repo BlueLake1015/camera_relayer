@@ -9,6 +9,7 @@
 #include "Format.h"
 
 class Chart;
+class ControlPanel;
 class VideoView;
 class QCheckBox;
 class QComboBox;
@@ -79,6 +80,7 @@ class CameraPage : public Page {
   void refresh() override;
   void closed() override;
   VideoView* video() const { return video_; }
+  ControlPanel* control() const { return control_; }
 
  private:
   struct Row {
@@ -90,15 +92,20 @@ class CameraPage : public Page {
   void loadHistory();
   void loadAddresses();
   void updateAddresses();
+  void loadReports();
+  void showEvents();
 
   QString id_;
   QLabel *title_, *stateIcon_, *stateText_, *problem_;
   QFrame* notice_;
   VideoView* video_;
+  ControlPanel* control_;
+  QVector<QJsonObject> reports_;  // events of the camera itself
+  double lastReport_ = 0;
   bool wantVideo_ = false;
   qint64 retryAt_ = 0;
   State checked_;
-  Row stream_, over_, uptime_, conversion_, encryption_, key_, next_, signature_, signingKey_, source_, here_;
+  Row stream_, over_, uptime_, conversion_, encryption_, key_, next_, signature_, signingKey_, source_, here_, active_;
   QPushButton *changeKey_, *revoke_;
   Chart *bitrate_, *fps_;
   QTabWidget* tabs_;

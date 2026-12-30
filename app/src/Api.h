@@ -26,6 +26,7 @@ class Api : public QObject {
   // failed().
   void get(QObject* context, const QString& path, Done done, Fail fail = {});
   void post(QObject* context, const QString& path, const QJsonObject& body, Done done, Fail fail = {});
+  void postData(QObject* context, const QString& path, const QByteArray& data, const QByteArray& type, Done done, Fail fail);
   void put(QObject* context, const QString& path, const QJsonObject& body, Done done, Fail fail = {});
   void remove(QObject* context, const QString& path, Done done, Fail fail = {});
 
@@ -41,7 +42,7 @@ class Api : public QObject {
   void unknownCertificate(const QSslCertificate& root, bool replaced);
 
  private:
-  void send(QObject* context, const QByteArray& method, const QString& path, const QByteArray* body, Done done, Fail fail);
+  void send(QObject* context, const QByteArray& method, const QString& path, const QByteArray* body, Done done, Fail fail, const QByteArray& type = "application/json");
   void sslErrors(QNetworkReply* reply, const QList<QSslError>& errors);
 
   QNetworkAccessManager* net_ = nullptr;

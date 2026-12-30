@@ -18,6 +18,7 @@ struct AudioSettings {
   int64_t bitrate = 128000;
   int sampleRate = 48000;  // 0 = keep the input rate when the encoder accepts it
   int channels = 0;        // 0 = keep the input layout (max 6)
+  int frameSamples = 0;    // per packet, for encoders without a frame size of their own (G.711)
 };
 
 // Codecs HLS/DASH players decode everywhere (AAC) or widely (MP3, AC-3, E-AC-3).

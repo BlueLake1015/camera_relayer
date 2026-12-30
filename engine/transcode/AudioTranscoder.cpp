@@ -158,7 +158,7 @@ bool AudioTranscoder::open(const Track& in, const AudioSettings& s, std::string*
     *err = "open audio encoder " + s.encoder + ": " + averr(ret);
     return false;
   }
-  d.frameSize = c->frame_size > 0 ? c->frame_size : 1024;
+  d.frameSize = c->frame_size > 0 ? c->frame_size : s.frameSamples > 0 ? s.frameSamples : 1024;
   d.fifo.reset(av_audio_fifo_alloc(c->sample_fmt, c->ch_layout.nb_channels, d.frameSize * 4));
   d.decFrame.reset(av_frame_alloc());
   return true;

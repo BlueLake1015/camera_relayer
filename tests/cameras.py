@@ -1,6 +1,6 @@
 """Simulated cameras and networks for e2e.py: everything that the relay has to connect to, except for
 what the relay itself can play. Standard library only. The pictures come from FFmpeg."""
-import base64, hashlib, heapq, http.server, random, re, select, socket, socketserver, struct, threading, time, urllib.error, urllib.request
+import base64, hashlib, heapq, http.server, math, random, re, select, socket, socketserver, struct, threading, time, urllib.error, urllib.request
 
 REALM, NONCE, USER, PASSWORD = "camera", "abcdef0123456789", "admin", "se:cret"
 
@@ -147,6 +147,93 @@ def rtsp_with_digest(algorithm, behind):
     return serve(talk)
 
 
+class TalkingCamera:
+    """An RTSP camera with digest login and a loudspeaker: ONVIF backchannel (Profile T). Pictures come
+    from the RTSP server on port `behind`; everything that is spoken is kept in `heard`."""
+
+    def __init__(self, behind):
+        self.behind, self.heard, self.times, self.ended, self.speaking = behind, b"", [], 0, 0
+        self.port = serve(self.talk)
+
+    def talk(self, c):
+        up, buf, track = None, b"", False
+        while True:
+            if buf[:1] == b"$" and len(buf) >= 4 and len(buf) >= 4 + int.from_bytes(buf[2:4], "big"):
+                n = 4 + int.from_bytes(buf[2:4], "big")
+                if up:
+                    up.sendall(buf[:n])
+                elif buf[1] == 0:
+                    self.heard += buf[16:n]
+                    self.times.append(time.monotonic())
+                buf = buf[n:]
+                continue
+            if buf[:1] != b"$" and b"\r\n\r\n" in buf:
+                head, buf = buf.split(b"\r\n\r\n", 1)
+                text = head.decode()
+                method, url = text.split()[:2]
+                seq = re.search(r"CSeq: *(\d+)", text, re.I)[1]
+                sent = re.search(r"^Authorization: (.*?)\r?$", text, re.M | re.I)
+                if method != "OPTIONS" and not digest_ok(sent and sent[1], method, "MD5"):
+                    c.sendall(f'RTSP/1.0 401 Unauthorized\r\nCSeq: {seq}\r\nWWW-Authenticate: Digest realm="{REALM}", nonce="{NONCE}", algorithm=MD5\r\n\r\n'.encode())
+                    continue
+                if up or (method == "DESCRIBE" and "backchannel" not in text) or (method != "DESCRIBE" and not track and method != "OPTIONS"):
+                    if not up:  # somebody who wants to see something
+                        up = socket.create_connection(("127.0.0.1", self.behind))
+                        threading.Thread(target=pipe, args=(up, c), daemon=True).start()
+                    up.sendall(re.sub(r"\r\nAuthorization:[^\r]*", "", text).encode() + b"\r\n\r\n")
+                    continue
+                more, body = "", ""
+                if method == "DESCRIBE":
+                    track = True
+                    body = ("v=0\r\no=- 1 1 IN IP4 192.0.2.7\r\ns=Camera\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:video\r\na=recvonly\r\n"
+                            "m=audio 0 RTP/AVP 8\r\na=control:audio\r\na=recvonly\r\nm=audio 0 RTP/AVP 0 97\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:97 G726-32/8000\r\na=control:speaker\r\na=sendonly\r\n")
+                    more = f"Content-Base: rtsp://192.0.2.7/live/\r\nContent-Type: application/sdp\r\nContent-Length: {len(body)}\r\n"
+                elif method == "SETUP":
+                    more = "Session: 77;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n" if url.endswith("/live/speaker") else ""
+                elif method == "PLAY":
+                    self.speaking += 1
+                    more = "Session: 77\r\n"
+                elif method == "TEARDOWN":
+                    self.ended += 1
+                c.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {seq}\r\n{more}\r\n{body}".encode())
+                continue
+            data = c.recv(65536)
+            if not data:
+                break
+            buf += data
+        if up:
+            up.close()
+
+    def tone(self):
+        """(seconds, share of 440 Hz in what was heard, longest pause between two packets)"""
+        samples = [ulaw(b) for b in self.heard]
+        if not samples:
+            return 0, 0, 0
+        power = sum(x * x for x in samples) / len(samples)
+        # In pieces, because a pause changes the phase
+        parts = [samples[i:i + 400] for i in range(0, len(samples) - 399, 400)]
+        tone = sum(sum(abs(sum(x * f(2 * math.pi * 440 * i / 8000) for i, x in enumerate(p)) * 2 / 400) ** 2 for f in (math.cos, math.sin)) / 2 for p in parts) / max(1, len(parts))
+        return len(samples) / 8000, tone / max(1e-9, power), max((b - a for a, b in zip(self.times, self.times[1:])), default=0)
+
+
+def ulaw(b):
+    b = ~b & 255
+    v = (((b & 15) << 3) + 132 << (b >> 4 & 7)) - 132
+    return -v if b & 128 else v
+
+
+def alaw_tone(seconds, frequency=440, at=0):
+    """G.711 A-law with 8 kHz"""
+    out = bytearray()
+    for i in range(int(seconds * 8000)):
+        v = int(8000 * math.sin(2 * math.pi * frequency * (i + at) / 8000)) >> 3
+        sign = 0x80 if v >= 0 else 0
+        v = v if v >= 0 else -v - 1
+        e = max(0, v.bit_length() - 5) if v > 31 else 0
+        out.append((sign | e << 4 | (v >> (e if e else 1) & 15)) ^ 0x55)
+    return bytes(out)
+
+
 def rtsp_over_http(behind):
     """RTSP in a pair of HTTP requests (QuickTime tunnel): GET for answers and pictures, POST with
     Base64 for requests."""
@@ -219,10 +306,13 @@ SOAP = '<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap
 
 class OnvifCamera:
     """Answers discovery on the loopback interface and the calls that lead to a stream address.
-    `media2`: also has the newer media service, the only one that knows H.265."""
+    `media2`: also has the newer media service, the only one that knows H.265.
+    It can be moved (`moves` has the commands), and reports events with report()."""
 
     def __init__(self, name, uri, media2, clock_offset=0):
         self.name, self.uri, self.media2, self.offset = name, uri, media2, clock_offset
+        self.moves, self.presets, self.subscription, self.pulls, self.renewals = [], {"1": "Gate", "2": "Car park"}, 0, 0, 0
+        self.messages, self.news = [], threading.Condition()
         self.port = serve(self.http)
         self.url = f"http://127.0.0.1:{self.port}/onvif/device_service"
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -286,17 +376,61 @@ class OnvifCamera:
             return "200 OK", f"<GetDeviceInformationResponse><Manufacturer>Example</Manufacturer><Model>{self.name}</Model><FirmwareVersion>1.2</FirmwareVersion><SerialNumber>42</SerialNumber></GetDeviceInformationResponse>"
         if action == "GetServices":
             more = f"<Service><Namespace>http://www.onvif.org/ver20/media/wsdl</Namespace><XAddr>{inner}media2</XAddr></Service>" if self.media2 else ""
+            more += "".join(f"<Service><Namespace>http://www.onvif.org/{n}/wsdl</Namespace><XAddr>{inner}{n[6:]}</XAddr></Service>" for n in ("ver20/ptz", "ver10/events"))
             return "200 OK", f"<GetServicesResponse><Service><Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace><XAddr>{inner}media</XAddr></Service>{more}</GetServicesResponse>"
         size = "<tt:Resolution><tt:Width>{}</tt:Width><tt:Height>{}</tt:Height></tt:Resolution>"
         if action == "GetProfiles" and new:
             return "200 OK", f"""<GetProfilesResponse><Profiles token="main"><Name>Main</Name><Configurations><VideoEncoder token="v"><tt:Encoding>H265</tt:Encoding>{size.format(3840, 2160)}
-                <tt:RateControl><tt:FrameRateLimit>25</tt:FrameRateLimit><tt:BitrateLimit>6000</tt:BitrateLimit></tt:RateControl></VideoEncoder><AudioEncoder token="a"><tt:Encoding>MP4A-LATM</tt:Encoding></AudioEncoder></Configurations></Profiles></GetProfilesResponse>"""
+                <tt:RateControl><tt:FrameRateLimit>25</tt:FrameRateLimit><tt:BitrateLimit>6000</tt:BitrateLimit></tt:RateControl></VideoEncoder><AudioEncoder token="a"><tt:Encoding>MP4A-LATM</tt:Encoding></AudioEncoder><PTZ token="p"><tt:NodeToken>node</tt:NodeToken></PTZ></Configurations></Profiles></GetProfilesResponse>"""
         if action == "GetProfiles":
-            one = """<Profiles token="{0}"><tt:Name>{0}</tt:Name><tt:VideoEncoderConfiguration token="v"><tt:Encoding>H264</tt:Encoding>{1}<tt:RateControl><tt:FrameRateLimit>25</tt:FrameRateLimit></tt:RateControl></tt:VideoEncoderConfiguration></Profiles>"""
+            one = """<Profiles token="{0}"><tt:Name>{0}</tt:Name><tt:VideoEncoderConfiguration token="v"><tt:Encoding>H264</tt:Encoding>{1}<tt:RateControl><tt:FrameRateLimit>25</tt:FrameRateLimit></tt:RateControl></tt:VideoEncoderConfiguration><tt:PTZConfiguration token="p"><tt:NodeToken>node</tt:NodeToken></tt:PTZConfiguration></Profiles>"""
             return "200 OK", "<GetProfilesResponse>" + one.format("high", size.format(1920, 1080)) + one.format("low", size.format(640, 360)) + "</GetProfilesResponse>"
         if action == "GetStreamUri":
             return "200 OK", f"<GetStreamUriResponse><Uri>{self.uri}</Uri></GetStreamUriResponse>" if new else f"<GetStreamUriResponse><MediaUri><tt:Uri>{self.uri}</tt:Uri></MediaUri></GetStreamUriResponse>"
+        text = lambda name: (re.search(rf"<(?:\w+:)?{name}(?:\s[^>]*)?>([^<]*)<", body) or ["", ""])[1]
+        fault = lambda t: ("500 Internal Server Error", f"<s:Fault><s:Reason><s:Text>{t}</s:Text></s:Reason></s:Fault>")
+        if action == "GetNode":
+            return "200 OK", """<GetNodeResponse><PTZNode token="node"><tt:SupportedPTZSpaces><tt:ContinuousPanTiltVelocitySpace/><tt:ContinuousZoomVelocitySpace/></tt:SupportedPTZSpaces>
+                <tt:MaximumNumberOfPresets>8</tt:MaximumNumberOfPresets><tt:HomeSupported>true</tt:HomeSupported></PTZNode></GetNodeResponse>"""
+        if action == "GetPresets":
+            return "200 OK", "<GetPresetsResponse>" + "".join(f'<Preset token="{t}"><tt:Name>{n}</tt:Name></Preset>' for t, n in self.presets.items()) + "</GetPresetsResponse>"
+        if action in ("ContinuousMove", "Stop", "GotoHomePosition", "GotoPreset", "RemovePreset", "SetPreset"):
+            if text("ProfileToken") not in ("high", "low", "main"):
+                return fault("No such profile")
+            preset = text("PresetToken")
+            if preset and preset not in self.presets:
+                return fault("The requested preset token does not exist")
+            speeds = [float(v) for v in re.findall(r'\b[xy]="([^"]+)"', body)]
+            self.moves.append((time.monotonic(), action, speeds or preset or text("PresetName")))
+            if action == "RemovePreset":
+                del self.presets[preset]
+            if action == "SetPreset":
+                self.presets[preset or str(max(map(int, self.presets), default=0) + 1)] = text("PresetName")
+            return "200 OK", f"<{action}Response/>"
+        reference = '<dom0:SubscriptionId xmlns:dom0="http://camera.example/event">{}</dom0:SubscriptionId>'
+        if action == "CreatePullPointSubscription":
+            self.subscription += 1
+            return "200 OK", f"""<CreatePullPointSubscriptionResponse><SubscriptionReference><wsa5:Address xmlns:wsa5="http://www.w3.org/2005/08/addressing">{inner}pull</wsa5:Address>
+                <wsa5:ReferenceParameters xmlns:wsa5="http://www.w3.org/2005/08/addressing">{reference.format(self.subscription)}</wsa5:ReferenceParameters></SubscriptionReference></CreatePullPointSubscriptionResponse>"""
+        if action in ("PullMessages", "Renew"):
+            if reference.format(self.subscription) not in body or "wsa:Action" not in body:
+                return fault("Unknown subscription")
+            if action == "Renew":
+                self.renewals += 1
+                return "200 OK", "<RenewResponse/>"
+            with self.news:
+                self.pulls += 1
+                self.news.wait_for(lambda: self.messages, 5)
+                messages, self.messages = "".join(self.messages), []
+            return "200 OK", f"<PullMessagesResponse>{messages}</PullMessagesResponse>"
         return "400 Bad Request", "<s:Fault><s:Reason><s:Text>Action not supported</s:Text></s:Reason></s:Fault>"
+
+    def report(self, topic, data, source="", operation="Changed"):
+        items = lambda d: "".join(f'<tt:SimpleItem Name="{k}" Value="{v}"/>' for k, v in d.items())
+        with self.news:
+            self.messages.append(f"""<wsnt:NotificationMessage xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2"><wsnt:Topic Dialect="d" xmlns:tns1="http://www.onvif.org/ver10/topics">tns1:{topic}</wsnt:Topic>
+                <wsnt:Message><tt:Message UtcTime="2026-12-30T00:00:00Z" PropertyOperation="{operation}"><tt:Source>{items(source or {"VideoSourceConfigurationToken": "1"})}</tt:Source><tt:Data>{items(data)}</tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>""")
+            self.news.notify_all()
 
 
 # ---------------------------------------------------------------- WebRTC

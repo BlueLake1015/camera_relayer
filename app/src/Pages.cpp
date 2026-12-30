@@ -27,6 +27,7 @@
 #include <cmath>
 
 #include "Chart.h"
+#include "ControlPanel.h"
 #include "Dialogs.h"
 #include "VideoView.h"
 
@@ -220,6 +221,9 @@ void MonitorPage::refresh() {
     const auto error = sentence(c["error"].toString());
     Cell state = cell(cameraState(c));
     if (!on) state = {tr("Off"), Level::Off};
+    QStringList now;
+    for (const QJsonValue a : c["control"]["active"].toArray()) now << a["text"].toString();
+    if (isLive && !now.isEmpty()) state = {tr("Live: %1").arg(now.join(", ")), Level::Warning};
     state.tip = error;
     const auto tracks = tracksText(c["tracks"].toArray());
     rows.append({{c["name"].toString(), {}, false, c["id"].toString(), c["id"].toString()}, state, {error.isEmpty() ? (tracks.isEmpty() ? "–" : tracks) : error, {}, false, error},
@@ -284,7 +288,20 @@ CameraPage::CameraPage(Api& api, Relay& relay) : Page(api, relay) {
   auto* top = new QHBoxLayout;
   top->setSpacing(16);
   video_ = new VideoView;
-  top->addWidget(video_, 3, Qt::AlignTop);
+  control_ = new ControlPanel(api_);
+  auto* left = new QVBoxLayout;
+  left->setSpacing(10);
+  left->addWidget(video_);
+  left->addWidget(control_);
+  left->addStretch();
+  top->addLayout(left, 3);
+  connect(control_, &ControlPanel::soundWanted, video_, &VideoView::setSound);
+  connect(control_, &ControlPanel::speaking, video_, &VideoView::setQuiet);
+  connect(control_, &ControlPanel::changed, this, &CameraPage::changed);
+  connect(video_, &VideoView::soundFailed, this, &CameraPage::message);
+  connect(video_, &VideoView::steered, this, [this](int x, int y, int zoom) {
+    if (!relay_.camera(id_).value("control")["ptz"].toObject().isEmpty()) control_->steer(x * 0.5, y * 0.5, zoom * 0.5);
+  });
   auto* info = new QVBoxLayout;
   auto* g = new QGridLayout;
   g->setColumnStretch(1, 1);
@@ -297,6 +314,8 @@ CameraPage::CameraPage(Api& api, Relay& relay) : Page(api, relay) {
   };
   stream_ = plain(tr("Stream"));
   over_ = plain(tr("Received over"));
+  active_ = row(g, tr("Reports now"));
+  active_.name->setToolTip(tr("What the camera notices itself, over ONVIF."));
   uptime_ = plain(tr("Live for"));
   conversion_ = plain(tr("Converted"));
   encryption_ = row(g, tr("Encryption"));
@@ -422,6 +441,9 @@ void CameraPage::show(const QString& id) {
     passphraseEpoch_ = -1;
     passphrase_.clear();
     retryAt_ = 0;
+    reports_.clear();
+    lastReport_ = 0;
+    control_->show(id);
   }
   id_ = id;
   wantVideo_ = true;
@@ -431,6 +453,7 @@ void CameraPage::show(const QString& id) {
 
 void CameraPage::closed() {
   wantVideo_ = false;
+  control_->steer(0, 0, 0);
   video_->stop();
   checked_ = {};
 }
@@ -454,6 +477,31 @@ void CameraPage::startVideo() {
       if (wantVideo_ && id == id_ && !video_->playing()) start(pem.toString().toUtf8());
     });
   }, [this](const QString& e) { video_->setMessage(e); });
+}
+
+void CameraPage::loadReports() {
+  api_.get(this, QStringLiteral("/control/%1?after=%2").arg(id_).arg(lastReport_, 0, 'f', 0), [this, id = id_, after = lastReport_](const QJsonValue& v) {
+    if (id != id_ || after != lastReport_) return;
+    const double last = v["control"]["last_event"].toDouble();
+    if (last < lastReport_) reports_.clear();  // the relay was started again
+    lastReport_ = last;
+    for (const QJsonValue e : v["events"].toArray()) reports_.append(e.toObject());
+    if (reports_.size() > 300) reports_.remove(0, reports_.size() - 300);
+    showEvents();
+  }, [](const QString&) {});
+}
+
+// Those of the relay and those of the camera in one list, the newest first
+void CameraPage::showEvents() {
+  Relay both;
+  for (const auto& e : relay_.events)
+    if (e["camera"].toString() == id_) both.events.append(e);
+  for (const auto& e : reports_) {
+    const auto text = e["text"].toString();
+    both.events.append({{"ms", e["ms"]}, {"camera", id_}, {"level", "camera"}, {"text", !e.contains("active") ? text : e["active"].toBool() ? tr("%1 begins").arg(text) : tr("%1 ends").arg(text)}});
+  }
+  std::stable_sort(both.events.begin(), both.events.end(), [](auto& a, auto& b) { return a["ms"].toDouble() < b["ms"].toDouble(); });
+  fillTable(events_, eventRows(both, id_));
 }
 
 void CameraPage::loadHistory() {
@@ -549,6 +597,12 @@ void CameraPage::refresh() {
   const auto text = [](const QString& s) { return State{Level::Off, s.isEmpty() ? QStringLiteral("–") : s}; };
   set(stream_, text(tracksText(c["tracks"].toArray())));
   set(over_, text(protocolText(c["protocol"].toString())));
+  const auto control = c["control"].toObject();
+  QStringList now;
+  for (const QJsonValue a : control["active"].toArray()) now << a["text"].toString();
+  const auto trouble = control["error"].toString();
+  set(active_, !trouble.isEmpty() ? State{Level::Warning, tr("No control: %1").arg(trouble)} : now.isEmpty() ? State{Level::Off, tr("Nothing")} : State{Level::Warning, now.join(", ")},
+      enabled && (control["events"].toBool() || !trouble.isEmpty()));
   set(uptime_, text(durationText(c["uptime_s"].toDouble())), live);
   QStringList converted;
   if (c["converted"].toBool()) converted << tr("video to H.264");
@@ -590,8 +644,12 @@ void CameraPage::refresh() {
     targets.append({{p["target"].toString(), {}, false, {}, p["id"].toString()}, cell(st), {sentence(p["error"].toString())}, {amountText(p["bytes"].toDouble()), {}, true}});
   }
   fillTable(targets_, targets);
-  fillTable(events_, eventRows(relay_, id_));
-  if (enabled) loadHistory();
+  showEvents();
+  if (enabled) {
+    loadHistory();
+    if (c["control"]["last_event"].toDouble() != lastReport_) loadReports();
+  }
+  control_->refresh(c);
 
   if (!live) {
     if (video_->playing()) video_->stop();
@@ -612,7 +670,7 @@ SecurityPage::SecurityPage(Api& api, Relay& relay) : Page(api, relay) {
   auto* t = new QVBoxLayout;
   t->addWidget(newLabel(tr("Access tokens"), "heading"));
   t->addWidget(newLabel(tr("Every receiver should have its own token, so that it can be removed alone."), "muted"));
-  table_ = newTable({tr("Receiver"), tr("Cameras"), tr("Token"), tr("Valid until")}, 1);
+  table_ = newTable({tr("Receiver"), tr("Cameras"), tr("Token"), tr("Allowed"), tr("Valid until")}, 1);
   table_->setMinimumHeight(190);
   t->addWidget(table_);
   auto* row = new QHBoxLayout;
@@ -711,7 +769,7 @@ void SecurityPage::refresh() {
     QStringList cams;
     for (const QJsonValue c : t["cameras"].toArray()) cams << relay_.cameraName(c.toString());
     const double end = t["expires"].toDouble();
-    rows.append({{t["name"].toString(), {}, false, {}, t["id"].toString()}, {cams.isEmpty() ? tr("All") : cams.join(", ")}, {t["secret"].toString()},
+    rows.append({{t["name"].toString(), {}, false, {}, t["id"].toString()}, {cams.isEmpty() ? tr("All") : cams.join(", ")}, {t["secret"].toString()}, {t["control"].toBool() ? tr("Watch and control") : tr("Watch")},
                  end <= 0 ? Cell{tr("Unlimited")} : end < relay_.now() ? Cell{tr("Expired"), Level::Critical} : Cell{dayText(end)}});
   }
   fillTable(table_, rows);
@@ -755,6 +813,8 @@ void SecurityPage::createToken() {
   all->setChecked(true);
   cams->setEnabled(false);
   connect(all, &QCheckBox::toggled, cams, &QWidget::setDisabled);
+  auto* control = new QCheckBox(tr("May move the cameras and speak through them"));
+  control->setObjectName("mayControl");
   auto* days = new QSpinBox;
   days->setRange(0, 3650);
   days->setSpecialValueText(tr("Unlimited"));
@@ -762,6 +822,7 @@ void SecurityPage::createToken() {
   f->addRow(tr("&Receiver"), name);
   f->addRow(all);
   f->addRow(cams);
+  f->addRow(control);
   f->addRow(tr("&Valid for"), days);
   auto* b = new QDialogButtonBox(QDialogButtonBox::Cancel);
   auto* ok = b->addButton(tr("Create token"), QDialogButtonBox::AcceptRole);
@@ -778,7 +839,7 @@ void SecurityPage::createToken() {
       if (cams->item(i)->checkState() == Qt::Checked) chosen.append(cams->item(i)->data(Qt::UserRole).toString());
   if (!all->isChecked() && chosen.isEmpty()) return emit message(tr("No token created: no camera was chosen"));
   const double end = days->value() ? static_cast<double>(relay_.now() + days->value() * 86400000LL) : 0;
-  api_.post(this, "/api/tokens", {{"name", name->text().trimmed()}, {"cameras", chosen}, {"expires", end}}, [this](const QJsonValue&) {
+  api_.post(this, "/api/tokens", {{"name", name->text().trimmed()}, {"cameras", chosen}, {"expires", end}, {"control", control->isChecked()}}, [this](const QJsonValue&) {
     emit message(tr("Access token created"));
     load();
   });

@@ -1,6 +1,8 @@
 #pragma once
 // HTTP(S) requests that keep their connection: playlists, segments, keys, ONVIF and WebRTC.
+#include <atomic>
 #include <map>
+#include <mutex>
 
 #include "Common.h"
 
@@ -27,13 +29,19 @@ class HttpClient {
   Reply get(const std::string& url, const Headers& headers = {}) { return send("GET", url, {}, {}, headers); }
   Reply send(const std::string& method, const std::string& url, const std::string& body, const std::string& type, const Headers& headers = {});
 
+  // Ends a request that another thread is waiting for, and refuses later ones.
+  void cancel();
+
   // PEM file with the roots accepted for all outgoing connections.
   static void setTrustFile(const std::string& path);
+  static std::string trustFile();
 
  private:
   const bool verify_, redirect_;
   std::string origin_;
-  std::unique_ptr<httplib::Client> client_;
+  std::mutex mu_;  // client_, for cancel()
+  std::shared_ptr<httplib::Client> client_;
+  std::atomic<bool> cancelled_{false};
 };
 
 // Resolves a reference in a document at `base`: absolute URL, absolute path or relative path. User

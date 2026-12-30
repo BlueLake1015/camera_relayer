@@ -4,6 +4,8 @@
 #include <set>
 #include <stdexcept>
 
+#include "control/Soap.h"
+
 namespace relay {
 namespace {
 
@@ -49,6 +51,13 @@ std::string unmaskUrl(std::string url, const std::string& old) {
   return url;
 }
 
+std::string onvifAddress(const std::string& url) {
+  try {
+    return url.empty() ? "" : onvif::deviceUrl(url);
+  } catch (const std::invalid_argument&) {
+    return "";
+  }
+}
 std::string hostOf(const std::string& url) {
   const auto u = util::Url::parse(url);
   return u ? u->host : "";
@@ -75,6 +84,7 @@ json Camera::toJson(bool s) const {
             {"verify_tls", verifyTls}, {"publish_key", publishKey}, {"publish_passphrase", publishPassphrase}, {"camera", relayCamera},
             {"token", s ? relayToken : mask(relayToken)}, {"protocol", relayProtocol}, {"rtp_port", rtpPort}}},
           {"security", {{"encrypt", encrypt}, {"rotate_seconds", rotateSeconds}, {"sign", sign}, {"verify", verify}, {"require_token", requireToken}}},
+          {"control", {{"url", onvifUrl}, {"user", onvifUser}, {"password", s ? onvifPassword : mask(onvifPassword)}, {"profile", onvifProfile}, {"events", onvifEvents}, {"talk", talk}}},
           {"outputs", outputs},
           {"segment_seconds", segmentSeconds},
           {"push", targets}};
@@ -109,6 +119,17 @@ Camera Camera::fromJson(const json& j, const Camera* old) {
   c.sign = text(sec, "sign", "relay");
   c.verify = text(sec, "verify", "report");
   c.requireToken = flag(sec, "require_token", true);
+  const json con = j.value("control", json::object());
+  c.onvifUrl = text(con, "url");
+  c.onvifUser = text(con, "user");
+  c.onvifPassword = text(con, "password");
+  if (c.onvifPassword == kMask) {
+    if (hostOf(onvifAddress(c.onvifUrl)) != hostOf(onvifAddress(o.onvifUrl))) bad("enter the ONVIF password again for the new address");
+    c.onvifPassword = o.onvifPassword;
+  }
+  c.onvifProfile = text(con, "profile");
+  c.onvifEvents = flag(con, "events", true);
+  c.talk = flag(con, "talk", true);
   if (j.contains("outputs"))
     for (auto& [name, on] : c.outputs) on = flag(j["outputs"], name.c_str(), on);
   c.segmentSeconds = number(j, "segment_seconds", 2, 0.5, 20, "The segment length");
@@ -151,6 +172,7 @@ void Camera::check() const {
     bad("Unknown input type " + inputType);
   }
   if (!std::set<std::string>{"tcp", "udp", "multicast", "http"}.count(transport)) bad("The RTSP transport must be tcp, udp, multicast or http");
+  if (!onvifUrl.empty() && onvifAddress(onvifUrl).empty()) bad("The ONVIF address must be a host or like http://192.168.1.20/onvif/device_service");
   if (publishKey.size() > 100 || publishKey.find_first_of(" ,=&?/#") != publishKey.npos) bad("The publish key must not contain spaces or , = & ? / #");
   if (!publishPassphrase.empty() && (publishPassphrase.size() < 10 || publishPassphrase.size() > 79)) bad("An SRT passphrase must have 10 to 79 characters");
   if (rotateSeconds && rotateSeconds < 10) bad("Keys can be changed every 10 seconds at most");
@@ -176,7 +198,7 @@ bool AccessToken::allows(const std::string& camera, int64_t now) const {
 }
 
 json AccessToken::toJson() const {
-  return {{"id", id}, {"name", name}, {"secret", secret}, {"cameras", cameras}, {"created", createdMs}, {"expires", expiresMs}};
+  return {{"id", id}, {"name", name}, {"secret", secret}, {"cameras", cameras}, {"created", createdMs}, {"expires", expiresMs}, {"control", control}};
 }
 
 // ---------------------------------------------------------------- Server
@@ -245,6 +267,7 @@ Settings::Settings(const Vault& vault, fs::path file) : vault_(vault), file_(std
       auto& in = c["input"];
       for (const char* k : {"url", "publish_key", "publish_passphrase", "token", "sdp"})
         if (in.contains(k)) in[k] = open(in[k], k);
+      if (c.contains("control") && c["control"].contains("password")) c["control"]["password"] = open(c["control"]["password"], "onvif_password");
       if (c.contains("push"))
         for (auto& p : c["push"])
           for (const char* k : {"url", "passphrase"})
@@ -253,7 +276,7 @@ Settings::Settings(const Vault& vault, fs::path file) : vault_(vault), file_(std
     }
     for (const auto& t : j.value("tokens", json::array()))
       tokens_.push_back({t.value("id", ""), t.value("name", ""), open(t.value("secret", json("")), "access_token"),
-                         t.value("cameras", std::vector<std::string>{}), t.value("created", int64_t{0}), t.value("expires", int64_t{0})});
+                         t.value("cameras", std::vector<std::string>{}), t.value("created", int64_t{0}), t.value("expires", int64_t{0}), t.value("control", false)});
     passwordHash_ = j.value("password", "");
   } catch (const std::invalid_argument& e) {
     throw std::runtime_error(file_.string() + ": " + e.what());
@@ -273,6 +296,7 @@ void Settings::save() {
   for (const auto& c : cameras_) {
     json j = c.toJson(true);
     for (const char* k : {"url", "publish_key", "publish_passphrase", "token", "sdp"}) seal(j["input"][k], k);
+    seal(j["control"]["password"], "onvif_password");
     for (auto& p : j["push"])
       for (const char* k : {"url", "passphrase"}) seal(p[k], k);
     cams.push_back(std::move(j));
@@ -337,9 +361,9 @@ void Settings::removeCamera(const std::string& id) {
   save();
 }
 
-AccessToken Settings::addToken(const std::string& name, std::vector<std::string> cameras, int64_t expiresMs) {
+AccessToken Settings::addToken(const std::string& name, std::vector<std::string> cameras, int64_t expiresMs, bool control) {
   std::lock_guard lock(mu_);
-  tokens_.push_back({crypto::hex(crypto::randomBytes(4)), name, crypto::randomToken(24), std::move(cameras), util::nowMs(), expiresMs});
+  tokens_.push_back({crypto::hex(crypto::randomBytes(4)), name, crypto::randomToken(24), std::move(cameras), util::nowMs(), expiresMs, control});
   save();
   return tokens_.back();
 }

@@ -12,6 +12,7 @@
 | [ICU](https://icu.unicode.org) and small libraries that Qt needs on Linux | of the distribution | Unicode-3.0, MIT, BSD and others | `lib/` of the Linux package |
 | [ONVIF Media Signing Framework](https://github.com/onvif/media-signing-framework) | b2b4b8a7 | MIT | `third_party/onvif-media-signing` |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib) | 0.18.3 | MIT | `third_party/cpp-httplib` |
+| [miniaudio](https://miniaud.io) | 0.11.26 | MIT-0 or public domain | `third_party/miniaudio` |
 | [nlohmann/json](https://github.com/nlohmann/json) | 3.11.3 | MIT | `third_party/nlohmann` |
 | [hls.js](https://github.com/video-dev/hls.js) | 1.5.17 | Apache-2.0 | `web/vendor` |
 

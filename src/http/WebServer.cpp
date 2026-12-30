@@ -5,8 +5,6 @@
 
 #include <stdexcept>
 
-#include "relay/Onvif.h"
-
 namespace relay {
 namespace {
 
@@ -80,6 +78,7 @@ bool WebServer::start(std::string* err) {
     server.set_payload_max_length(1024 * 1024);
     server.set_keep_alive_max_count(1000);
     server.set_keep_alive_timeout(15);
+    server.set_tcp_nodelay(true);
 #ifndef _WIN32
     server.set_socket_options([](socket_t sock) {
       int one = 1;
@@ -232,8 +231,10 @@ void WebServer::media(const Req& req, Res& res, const std::string& protocol, boo
 
 // ---------------------------------------------------------------- WebRTC
 
-// WHEP (play) and WHIP (publish): the offer comes in, the answer goes out.
-void WebServer::webrtc(const Req& req, Res& res, bool publish) {
+// WHEP (play), WHIP (publish) and the same for sound to a camera (speak): the offer comes in, the
+// answer goes out.
+void WebServer::webrtc(const Req& req, Res& res, Direction direction) {
+  const bool publish = direction == Direction::Publish;
   const std::string id = req.matches[1];
   res.set_header("Access-Control-Allow-Origin", "*");
   res.set_header("Access-Control-Expose-Headers", "Location, Relay-Renew");
@@ -243,15 +244,83 @@ void WebServer::webrtc(const Req& req, Res& res, bool publish) {
   std::string secret = bearer(req);
   if (publish && secret.empty()) secret = req.get_param_value("key");
   const std::vector<std::string> hosts = {host, req.local_addr};
-  const auto a = publish ? relay_.webrtcPublish(id, req.body, secret, req.remote_addr, hosts) : relay_.webrtcPlay(id, req.body, secret, signedIn(req), req.remote_addr, hosts);
+  std::string who;
+  if (direction == Direction::Speak && (who = controller(req, res)).empty()) return;
+  const auto a = !who.empty() ? relay_.webrtcSpeak(id, req.body, who, req.remote_addr, hosts) : publish ? relay_.webrtcPublish(id, req.body, secret, req.remote_addr, hosts) : relay_.webrtcPlay(id, req.body, secret, signedIn(req), req.remote_addr, hosts);
   if (a.status != 201) return fail(res, a.status, a.text);
   res.status = 201;
   res.set_header("Cache-Control", "no-store");
-  res.set_header("Location", (publish ? "/whip/" : "/whep/") + id + "/" + a.session);
+  res.set_header("Location", (publish ? "/whip/" : direction == Direction::Speak ? "/speak/" : "/whep/") + id + "/" + a.session);
   // When a player should connect again to get new keys, in seconds.
-  if (const auto keys = publish ? nullptr : relay_.keys(id))
+  if (const auto keys = direction == Direction::Play ? relay_.keys(id) : nullptr)
     if (const auto next = keys->next(); next && next->fromMs > util::nowMs()) res.set_header("Relay-Renew", std::to_string((next->fromMs - util::nowMs()) / 1000 + 1));
   res.set_content(a.text, "application/sdp");
+}
+
+// ---------------------------------------------------------------- control
+
+std::string WebServer::controller(const Req& req, Res& res) const {
+  const std::string id = req.matches[1];
+  if (signedIn(req)) return "The administrator";
+  auto who = relay_.mayControl(id, bearer(req));
+  if (who.empty()) fail(res, 403, relay_.settings().authorize(bearer(req), id) ? "this access token does not allow control" : "invalid access token");
+  return who;
+}
+
+void WebServer::controlRoutes(httplib::Server& s) {
+  // State and events, for everybody who may see the camera. Waits up to `wait` seconds for an event
+  // after the one with the number `after`.
+  s.Get(R"(/control/([\w-]+))", [this](const Req& q, Res& r) {
+    const std::string id = q.matches[1];
+    const bool admin = signedIn(q);
+    if (!admin && !relay_.settings().authorize(bearer(q), id)) return fail(r, 403, "invalid access token");
+    const auto c = relay_.control(id);
+    if (!c) return fail(r, 404, "unknown camera");
+    const auto after = std::strtoull(q.get_param_value("after").c_str(), nullptr, 10);
+    int wait = std::clamp(std::atoi(q.get_param_value("wait").c_str()), 0, 20) * 1000;
+    if (++waiting_ > kMaxWaiting) wait = 0;
+    json list = json::array();
+    for (const auto& e : c->events(after, wait)) list.push_back(e.toJson());
+    --waiting_;
+    reply(r, {{"allowed", admin || !relay_.mayControl(id, bearer(q)).empty()}, {"control", c->status()}, {"speaker", relay_.voice(id)->status()}, {"events", list}});
+  });
+  s.Post(R"(/control/([\w-]+))", [this](const Req& q, Res& r) {
+    if (controller(q, r).empty()) return;
+    const auto c = relay_.control(q.matches[1]);
+    if (!c) return fail(r, 404, "unknown camera");
+    const auto j = body(q);
+    if (!j.is_object()) throw std::invalid_argument("expected a command");
+    c->command(j);
+    reply(r, {{"ok", true}});
+  });
+  // Speaking without WebRTC: begin, G.711 with 8 kHz in pieces, end.
+  s.Post(R"(/control/([\w-]+)/talk)", [this](const Req& q, Res& r) {
+    const auto who = controller(q, r);
+    if (who.empty()) return;
+    body(q);
+    if (!relay_.voice(q.matches[1])) return fail(r, 404, "unknown camera");
+    try {
+      reply(r, {{"session", relay_.speak(q.matches[1], who)}}, 201);
+    } catch (const std::invalid_argument& e) {
+      fail(r, 409, e.what());
+    }
+  });
+  s.Post(R"(/control/([\w-]+)/talk/([\w-]+))", [this](const Req& q, Res& r) {
+    if (controller(q, r).empty()) return;
+    const auto type = util::toLower(q.get_header_value("Content-Type"));
+    const int codec = type.rfind("audio/pcma", 0) == 0 ? AV_CODEC_ID_PCM_ALAW : type.rfind("audio/pcmu", 0) == 0 ? AV_CODEC_ID_PCM_MULAW : 0;
+    if (!codec) return fail(r, 415, "expected audio/PCMA or audio/PCMU");
+    const auto v = relay_.voice(q.matches[1]);
+    if (!v || q.body.size() > 16000 || !v->sound(q.matches[2], codec, 8000, 1, reinterpret_cast<const uint8_t*>(q.body.data()), q.body.size())) return fail(r, 410, "the conversation has ended");
+    reply(r, {{"ok", true}});
+  });
+  s.Delete(R"(/control/([\w-]+)/talk/([\w-]+))", [this](const Req& q, Res& r) {
+    if (controller(q, r).empty()) return;
+    if (const auto v = relay_.voice(q.matches[1])) v->end(q.matches[2]);
+    reply(r, {{"ok", true}});
+  });
+  s.Post(R"(/speak/([\w-]+))", [this](const Req& q, Res& r) { webrtc(q, r, Direction::Speak); });
+  s.Delete(R"(/speak/([\w-]+)/([\w-]+))", [this](const Req& q, Res& r) { r.status = relay_.webrtcEnd(q.matches[2]) ? 200 : 404; });
 }
 
 // ---------------------------------------------------------------- routes
@@ -302,7 +371,7 @@ void WebServer::routes(httplib::Server& s, bool tls) {
   });
   for (const bool publish : {false, true}) {
     const std::string path = publish ? R"(/whip/([\w-]+))" : R"(/whep/([\w-]+))";
-    s.Post(path, [this, publish](const Req& q, Res& r) { webrtc(q, r, publish); });
+    s.Post(path, [this, publish](const Req& q, Res& r) { webrtc(q, r, publish ? Direction::Publish : Direction::Play); });
     s.Delete(path + R"(/([\w-]+))", [this](const Req& q, Res& r) {
       r.set_header("Access-Control-Allow-Origin", "*");
       r.status = relay_.webrtcEnd(q.matches[2]) ? 200 : 404;
@@ -319,6 +388,7 @@ void WebServer::routes(httplib::Server& s, bool tls) {
       r.status = 204;
     });
   }
+  controlRoutes(s);
   s.Get(R"(/api/pull/([\w-]+))", [this](const Req& q, Res& r) {
     const std::string id = q.matches[1];
     if (!signedIn(q) && !relay_.settings().authorize(bearer(q), id)) return fail(r, 403, "invalid access token");
@@ -401,10 +471,7 @@ void WebServer::routes(httplib::Server& s, bool tls) {
     body(q);
     reply(r, relay_.findCameras());
   }));
-  s.Post("/api/onvif/streams", on([](const Req& q, Res& r) {
-    const auto j = body(q);
-    reply(r, onvif::probe(j.value("device", ""), j.value("user", ""), j.value("password", ""), j.value("verify_tls", true)));
-  }));
+  s.Post("/api/onvif/streams", on([this](const Req& q, Res& r) { reply(r, relay_.askCamera(body(q))); }));
   for (const bool restart : {true, false})
     s.Post(restart ? "/api/restart" : "/api/stop", on([this, restart](const Req& q, Res& r) {
       body(q);
@@ -432,8 +499,8 @@ void WebServer::routes(httplib::Server& s, bool tls) {
     const auto j = body(q);
     const auto name = util::trim(j.value("name", ""));
     if (name.empty() || name.size() > 100) throw std::invalid_argument("Enter a name for the receiver");
-    const auto t = relay_.settings().addToken(name, j.value("cameras", std::vector<std::string>{}), j.value("expires", int64_t{0}));
-    relay_.event("info", "", "Access token created for " + name);
+    const auto t = relay_.settings().addToken(name, j.value("cameras", std::vector<std::string>{}), j.value("expires", int64_t{0}), j.value("control", false));
+    relay_.event("info", "", "Access token created for " + name + (t.control ? ", with control of the cameras" : ""));
     reply(r, t.toJson(), 201);
   }));
   s.Delete(R"(/api/tokens/(\w+))", on([this](const Req& q, Res& r) {

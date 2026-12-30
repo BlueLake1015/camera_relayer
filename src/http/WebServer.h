@@ -32,7 +32,11 @@ class WebServer {
   using Res = httplib::Response;
   void routes(httplib::Server& s, bool tls);
   void media(const Req& req, Res& res, const std::string& protocol, bool tls);
-  void webrtc(const Req& req, Res& res, bool publish);
+  enum class Direction { Play, Publish, Speak };
+  void webrtc(const Req& req, Res& res, Direction direction);
+  // Name of whoever may control the camera, otherwise answers with an error and returns "".
+  std::string controller(const Req& req, Res& res) const;
+  void controlRoutes(httplib::Server& s);
   bool admin(const Req& req, Res& res) const;
   bool signedIn(const Req& req) const;
   void login(const Req& req, Res& res, bool tls);

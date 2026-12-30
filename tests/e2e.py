@@ -1,10 +1,11 @@
-"""End-to-end tests: e2e.py <camera-relayer> <sdk> <chain|players|inputs|cameras|webrtc|ui> [--keep]
+"""End-to-end tests: e2e.py <camera-relayer> <sdk> <chain|players|inputs|cameras|webrtc|control|ui> [--keep]
 
   chain    relay B takes the pictures of relay A over all six protocols, while A changes its
            encryption keys every 10 seconds and its signing key twice
   players  FFmpeg as a player that knows nothing about this program
   inputs   unencrypted sources in all protocols, access control, revocation, restart
   webrtc   WHIP and WHEP with FFmpeg and between relays, also over a bad network
+  control  moving a camera, its events, speaking through it, also through another relay
   cameras  all other kinds of cameras: HTTP, UDP, multicast, tunnels, logins, foreign DASH, ONVIF
   ui       the Qt interface, used like by a person. Its pictures are kept with --keep
 
@@ -77,8 +78,8 @@ def fragment_time(data):
 
 def udp_block(n):
     """First of n consecutive UDP ports. Every group searches in its own range."""
-    first = 24000 + 1300 * ["chain", "players", "inputs", "ui", "cameras", "webrtc"].index(group)
-    for base in range(first, first + 1300, n):
+    first = 24000 + 1100 * ["chain", "players", "inputs", "ui", "cameras", "webrtc", "control"].index(group)
+    for base in range(first, first + 1100, n):
         block = []
         try:
             for i in range(n):
@@ -159,8 +160,18 @@ class Relay:
         if not all(good):
             raise RuntimeError("cameras are missing")
 
-    def token(self, *cameras):
-        return self.api("POST", "/api/tokens", {"name": "test", "cameras": list(cameras)})["secret"]
+    def token(self, *cameras, name="test", control=False):
+        return self.api("POST", "/api/tokens", {"name": name, "cameras": list(cameras), "control": control})["secret"]
+
+    def ask(self, method, path, body=None, token="", kind="application/json"):
+        """Like a receiver: status and answer."""
+        data = body if isinstance(body, bytes) else None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(f"https://{HOST}:{self.ports['https']}{path}", data, {"Authorization": "Bearer " + token, "Content-Type": kind}, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=20, context=self.tls) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
 
 
 def ffmpeg(*args, env=ENV):
@@ -544,18 +555,19 @@ def cameras():
     b.wait([*urls, "rtp"], 20)
     time.sleep(3)  # sources that have kept some seconds for us send them at once
     mark = max(e["id"] for e in b.api("GET", "/api/status")["events"])
-    low = {}
-    for _ in range(6):  # steady: no gaps, and not faster than the camera
+    seen = {}
+    for _ in range(6):
         time.sleep(1.5)
         for id, c in b.cameras().items():
-            if not 20 < c["fps"] < 30:
-                low.setdefault(id, []).append(c["fps"])
+            seen.setdefault(id, []).append(c["fps"])
+    # Some bring pictures that they have kept at first. Then: no gaps, and not faster than the camera.
+    uneven = {id: rates for id, rates in seen.items() if not all(20 < r < 30 for r in rates[-3:])}
     status = b.api("GET", "/api/status")
     problems = [f"{e['camera']}: {e['text']}" for e in status["events"] if e["id"] > mark and e["level"] != "info"]
     for c in status["cameras"]:
         mine = [p for p in problems if p.startswith(c["id"] + ":")]
-        check(c["state"] == "live" and not mine and len(low.get(c["id"], [])) < 2 and c["signing"]["signatures"] > 5,
-              f"'{c['id']}' {c['state']} {[t['codec'] for t in c['tracks']]}{' converted' if c['converted'] else ''}, {c['fps']} fps, {c['signing']['signatures']} signatures {low.get(c['id'], '')} {mine}")
+        check(c["state"] == "live" and not mine and c["id"] not in uneven and c["signing"]["signatures"] > 5,
+              f"'{c['id']}' {c['state']} {[t['codec'] for t in c['tracks']]}{' converted' if c['converted'] else ''}, {c['fps']} fps, {c['signing']['signatures']} signatures {uneven.get(c['id'], '')} {mine}")
 
 
 # ---------------------------------------------------------------- WebRTC
@@ -668,6 +680,165 @@ def webrtc():
         check(code == 0 or os.name == "nt", f"relay {r.name} stops cleanly ({code})")
 
 
+# ---------------------------------------------------------------- control
+def control():
+    a = Relay("a")
+    b = Relay("b", roots=a.root)
+    c = Relay("c", roots=b.root)
+    a.add("feed", push_input("feed"), {"encrypt": False, "sign": "off", "require_token": False})
+    rtsp_camera(a, "feed", "h264")
+    a.wait(["feed"])
+    speaker = simulated.TalkingCamera(a.ports["rtsp"])
+    login = f"{simulated.USER}:{simulated.PASSWORD.replace(':', '%3A')}@127.0.0.1"
+    device = simulated.OnvifCamera("Dome", "", True, clock_offset=3600)
+    stream = f"rtsp://{login}:{speaker.port}/live/feed"
+    b.add("dome", {"type": "pull", "url": stream}, {"encrypt": True}, control={"url": f"127.0.0.1:{device.port}", "profile": "low"})  # with the login of the stream
+    b.add("fixed", {"type": "pull", "url": f"rtsp://127.0.0.1:{a.ports['rtsp']}/live/feed"}, {"encrypt": True})
+    see, move = b.token(name="Viewer"), b.token(name="Guard", control=True)
+    c.add("far", {"type": "relay", "url": f"https://{HOST}:{b.ports['https']}", "camera": "dome", "token": move, "protocol": "srt"}, {"encrypt": True})
+    c.add("seen", {"type": "relay", "url": f"https://{HOST}:{b.ports['https']}", "camera": "dome", "token": see, "protocol": "srt"}, {"encrypt": True})
+    b.wait(["dome", "fixed"])
+    c.wait(["far", "seen"])
+
+    def ready(relay, camera, token, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end:
+            _, j = relay.ask("GET", f"/control/{camera}", token=token)
+            if j["control"]["ptz"] and j["control"]["events"] and j["control"]["talk"]:
+                break
+            time.sleep(0.2)
+        return j
+    j = ready(b, "dome", move)
+    check(j["allowed"] and j["control"]["ptz"] and [p["name"] for p in j["control"]["ptz"]["presets"]] == ["Gate", "Car park"] and j["control"]["talk"] and j["control"]["events"], f"the camera can be controlled: {j}")
+    j = b.ask("GET", "/control/fixed", token=move)[1]["control"]
+    check(j["state"] == "ready" and not j["ptz"] and not j["talk"] and not j["events"], f"another one cannot: {j}")
+    guard, viewer = c.token(control=True), c.token()
+    check(ready(c, "far", guard)["control"]["ptz"]["pan_tilt"], "and through another relay")
+
+    # ---- who may
+    for path, body, kind in (("/control/dome", {"action": "home"}, "application/json"), ("/control/dome/talk", {}, "application/json"), ("/speak/dome", b"v=0", "application/sdp")):
+        for token, text in ((see, "does not allow"), ("wrong", "invalid"), ("", "invalid")):
+            status, j = b.ask("POST", path, body, token, kind)
+            check(status == 403 and text in j["error"], f"{path} is refused with {'a token for viewing' if token == see else 'no valid token'}: {j.get('error')}")
+    check(b.ask("GET", "/control/dome", token="wrong")[0] == 403 and b.ask("GET", "/control/dome", token=see)[1]["allowed"] is False, "a token for viewing shows the state only")
+    check(not device.moves and not speaker.speaking, "nothing has reached the camera")
+
+    # ---- moving
+    def go(relay, camera, token, **command):
+        return relay.ask("POST", f"/control/{camera}", command, token)
+    check(go(b, "dome", move, action="move", x=0.5, y=-2, zoom=0)[0] == 200 and device.moves[-1][1:] == ("ContinuousMove", [0.5, -1.0, 0.0]), f"move: {device.moves[-1:]}")
+    time.sleep(1.5)
+    go(b, "dome", move, action="move", x=0.5, y=0, zoom=0.25)
+    renewed = time.monotonic()
+    time.sleep(3)
+    check(device.moves[-1][1] == "Stop" and 2 < device.moves[-1][0] - renewed < 3 and len(device.moves) == 3, f"the camera stops when nobody goes on: {[m[1] for m in device.moves]}")
+    go(b, "dome", move, action="move", x=-1, y=0, zoom=0)
+    go(b, "dome", move, action="stop")
+    check([m[1] for m in device.moves[-2:]] == ["ContinuousMove", "Stop"], "stop")
+    for command, expected in (({"action": "goto", "preset": "2"}, ("GotoPreset", "2")), ({"action": "home"}, ("GotoHomePosition", "")), ({"action": "save", "name": "Door & <yard>"}, ("SetPreset", "Door &amp; &lt;yard&gt;")), ({"action": "delete", "preset": "1"}, ("RemovePreset", "1"))):
+        status, j = go(b, "dome", move, **command)
+        check(status == 200 and device.moves[-1][1:] == expected, f"{command}: {j}")
+    names = [p["name"] for p in b.ask("GET", "/control/dome", token=move)[1]["control"]["ptz"]["presets"]]
+    check(names == ["Car park", "Door & <yard>"], f"positions afterwards: {names}")
+    for command, text in (({"action": "goto", "preset": "99"}, "does not exist"), ({"action": "goto"}, "Choose"), ({"action": "jump"}, "Unknown"), ({"action": "save"}, "name")):
+        status, j = go(b, "dome", move, **command)
+        check(status == 400 and text in j["error"], f"{command} is refused: {j.get('error')}")
+    check(go(b, "fixed", move, action="move", x=1)[0] == 400, "a camera without ONVIF cannot be moved")
+
+    # ---- events
+    last = b.ask("GET", "/control/dome", token=see)[1]["control"]["last_event"]
+    answers = {}
+
+    def wait_for(relay, camera, token, after, key):
+        start = time.monotonic()
+        answers[key] = relay.ask("GET", f"/control/{camera}?after={after}&wait=10", token=token)[1], time.monotonic() - start
+    waiting = [threading.Thread(target=wait_for, args=x) for x in ((b, "dome", see, last, "b"), (c, "seen", viewer, 0, "c"))]
+    for t in waiting:
+        t.start()
+    time.sleep(1)
+    device.report("Monitoring/ProcessorUsage", {"Value": "17"})
+    device.report("RuleEngine/CellMotionDetector/Motion", {"IsMotion": "false"}, operation="Initialized")
+    device.report("RuleEngine/CellMotionDetector/Motion", {"IsMotion": "true"})
+    device.report("RuleEngine/CellMotionDetector/Motion", {"IsMotion": "true"})
+    for t in waiting:
+        t.join()
+    for key, (j, seconds) in answers.items():
+        check(len(j["events"]) == 1 and j["events"][0]["kind"] == "motion" and j["events"][0]["active"] and [x["text"] for x in j["control"]["active"]] == ["Motion"] and seconds < 4, f"relay {key} reports motion after {seconds:.1f} s: {j['events']}")
+    device.report("Device/Trigger/DigitalInput", {"LogicalState": "true"}, {"InputToken": "Door 1"})
+    device.report("RuleEngine/LineDetector/Crossed", {"ObjectId": "15"}, {"Rule": "Fence"})
+    device.report("RuleEngine/CellMotionDetector/Motion", {"IsMotion": "false"})
+    time.sleep(1)
+    j = b.ask("GET", f"/control/dome?after={last + 1}", token=see)[1]
+    check([(e["text"], e.get("active")) for e in j["events"]] == [("Digital input (Door 1)", True), ("Line crossed (Fence)", None), ("Motion", False)] and [x["text"] for x in j["control"]["active"]] == ["Digital input (Door 1)"], f"more events: {j}")
+    before = device.subscription
+    with device.news:
+        device.subscription += 5  # the camera has forgotten us
+    time.sleep(0.1)
+    check(device.renewals >= 0 and device.pulls > 1, f"{device.pulls} requests for events")
+
+    # ---- speaking
+    def speak(relay, camera, token, seconds):
+        status, j = relay.ask("POST", f"/control/{camera}/talk", {}, token)
+        if not check(status == 201, f"speaking through '{camera}' begins: {j}"):
+            return ""
+        session, start, sent = j["session"], time.monotonic(), 0
+        while sent < seconds * 8000:
+            piece = simulated.alaw_tone(0.1, at=sent)
+            status, j = relay.ask("POST", f"/control/{camera}/talk/{session}", piece, token, "audio/PCMA")
+            if status != 200:
+                check(False, f"sound refused: {j}")
+                break
+            sent += len(piece)
+            time.sleep(max(0, start + sent / 8000 - time.monotonic()))
+        return session
+
+    def heard(what, seconds, less=0.2):
+        time.sleep(0.6)
+        length, share, pause = speaker.tone()
+        check(seconds - less < length < seconds + 0.1 and share > 0.9 and pause < 0.2, f"{what}: the camera hears {length:.2f} s, {share * 100:.0f} % of it the tone, longest pause {pause * 1000:.0f} ms")
+        speaker.heard, speaker.times = b"", []
+    session = speak(b, "dome", move, 3)
+    status, j = b.ask("POST", "/control/dome/talk", {}, move)
+    check(status == 409 and "Guard is speaking" in j["error"], f"only one at a time: {j.get('error')}")
+    check(b.ask("GET", "/control/dome", token=see)[1]["speaker"]["who"] == "Guard", "the state says who speaks")
+    b.ask("DELETE", f"/control/dome/talk/{session}", token=move)
+    heard("in pieces over HTTPS", 3)
+    check(speaker.ended == 1 and b.ask("POST", f"/control/dome/talk/{session}", b"\x55" * 800, move, "audio/PCMA")[0] == 410, "the conversation has ended")
+
+    session = speak(c, "far", guard, 2)
+    c.ask("DELETE", f"/control/far/talk/{session}", token=guard)
+    heard("through two relays", 2)
+    status, j = c.ask("POST", "/control/seen/talk", {}, guard)
+    check(status == 409 and "does not allow control" in j["error"], f"a token for viewing at the other relay does not allow it: {j.get('error')}")
+
+    p = ffmpeg("-re", "-f", "lavfi", "-i", "sine=440:r=48000:d=4", "-c:a", "opus", "-strict", "-2", "-ac", "2", "-authorization", move, "-f", "whip", f"http://127.0.0.1:{b.ports['http']}/speak/dome")
+    p.wait(timeout=20)
+    heard("over WebRTC", 4, 0.6)  # FFmpeg does not wait at the end
+    speak(b, "dome", move, 0.3)
+    ended = speaker.ended
+    time.sleep(5.8)
+    check(speaker.ended == ended + 1 and b.ask("GET", "/control/dome", token=see)[1]["speaker"] is None, "without sound it ends by itself")
+
+    # ---- through another relay, and after the camera has forgotten the subscription
+    check(go(c, "far", guard, action="move", x=1, y=0, zoom=0)[0] == 200 and go(c, "far", guard, action="stop")[0] == 200 and [m[1] for m in device.moves[-2:]] == ["ContinuousMove", "Stop"], "moved through two relays")
+    status, j = go(c, "seen", guard, action="home")
+    check(status == 400 and "does not allow control" in j["error"], f"not with a token for viewing: {j.get('error')}")
+    end = time.time() + 25
+    while time.time() < end and device.subscription < before + 6:
+        time.sleep(0.2)
+    check(device.subscription >= before + 6, "a new subscription after the camera has lost the old one")
+    last = b.ask("GET", "/control/dome", token=see)[1]["control"]["last_event"]
+    device.report("VideoSource/GlobalSceneChange/ImagingService", {"State": "true"})
+    j = b.ask("GET", f"/control/dome?after={last}&wait=8", token=see)[1]
+    check([e["kind"] for e in j["events"]] == ["tamper"], f"events arrive again: {j['events']}")
+    files = "".join((r.dir / "settings.json").read_text() for r in (a, b, c)) + "".join((tmp / f"{n}.log").read_text(errors="replace") for n in "abc")
+    check(simulated.PASSWORD not in files and move not in files and "%3Acret" not in files, "no passwords in files and logs")
+    for r in (c, b):
+        r.process.terminate()
+        code = r.process.wait(timeout=20)
+        check(code == 0 or os.name == "nt", f"relay {r.name} stops cleanly ({code})")
+
+
 # ---------------------------------------------------------------- Qt interface
 def ui():
     a = Relay("a")
@@ -678,7 +849,11 @@ def ui():
     (fresh / "settings.json").write_text(json.dumps({"server": {"name": "fresh", "bind": "127.0.0.1", "ports": free_ports()}}))
     first = subprocess.Popen([test, "--first-start"], env=dict(env, CAMERA_RELAYER_DATA=str(fresh)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     processes.append(first)
-    simulated.OnvifCamera("Yard", "rtsp://192.0.2.7/live/found", True)
+    feed = Relay("feed")
+    feed.add("feed", push_input("feed"), {"encrypt": False, "sign": "off", "require_token": False})
+    rtsp_camera(feed, "feed", "h264")
+    speaker = simulated.TalkingCamera(feed.ports["rtsp"])
+    yard = simulated.OnvifCamera("Yard", f"rtsp://192.0.2.7:{speaker.port}/live/feed", True)
     p = subprocess.Popen([test, f"http://127.0.0.1:{a.ports['http']}", f"https://{HOST}:{a.ports['https']}", "test password", str(tmp), simulated.USER, simulated.PASSWORD], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     processes.append(p)
     for line in p.stdout:
@@ -691,6 +866,13 @@ def ui():
                     camera(url, "h264", "alaw", "-f", "rtsp", "-rtsp_transport", "tcp").wait()
                     time.sleep(0.5)
             threading.Thread(target=keep_sending, daemon=True).start()
+        elif line.startswith("REPORT"):
+            yard.report("RuleEngine/CellMotionDetector/Motion", {"IsMotion": "true"})
+        elif line.startswith("CONTROLLED"):
+            moves = [m[1:] for m in yard.moves]
+            check([m[0] for m in moves] == ["ContinuousMove", "ContinuousMove", "Stop", "ContinuousMove", "Stop", "GotoPreset"] and moves[0][1] == [0.5, 0.0, 0.0] and moves[3][1] == [0.0, 0.0, 0.5], f"the camera was moved: {moves}")
+            length, share, pause = speaker.tone()
+            check(1.6 < length < 3 and share > 0.9 and pause < 0.25 and speaker.ended == 1, f"the camera has heard {length:.1f} s from the microphone, {share * 100:.0f} % of it the tone, longest pause {pause * 1000:.0f} ms")
         elif line.startswith("FAIL"):
             check(False, line[6:].strip())
         else:
@@ -707,7 +889,7 @@ def ui():
 
 started = time.time()
 try:
-    {"chain": chain, "players": players, "inputs": inputs, "cameras": cameras, "webrtc": webrtc, "ui": ui}[group]()
+    {"chain": chain, "players": players, "inputs": inputs, "cameras": cameras, "webrtc": webrtc, "control": control, "ui": ui}[group]()
 except Exception as e:
     import traceback
     traceback.print_exc()

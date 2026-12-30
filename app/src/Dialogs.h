@@ -10,6 +10,7 @@ class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
+class QPushButton;
 class QSpinBox;
 class QStackedWidget;
 class QTableWidget;
@@ -29,6 +30,7 @@ class CameraDialog : public QDialog {
   void save();
   void showAddresses();
   void find();
+  void checkControl();
   void addTarget(const QJsonObject& target);
   QJsonObject values() const;
 
@@ -41,6 +43,12 @@ class CameraDialog : public QDialog {
   QComboBox *type_, *transport_, *protocol_, *sign_, *verify_;
   QStackedWidget* source_;
   QCheckBox *enabled_, *verifyTls_, *relayVerifyTls_, *encrypt_, *requireToken_;
+  QLineEdit *onvifUrl_, *onvifUser_, *onvifPassword_;
+  QCheckBox *onvifEvents_, *talk_;
+  QPushButton* check_;
+  QLabel* checked_;
+  QWidget *ownControl_, *otherControl_;
+  QString profile_;  // of ONVIF, for the address below
   QPlainTextEdit *sdp_, *cameraAddresses_;
   QSpinBox* rtpPort_;
   QLabel* rtpLabel_;
@@ -55,7 +63,7 @@ class CameraDialog : public QDialog {
   QList<Target> targets_;
   QVBoxLayout* targetList_;
   QLabel* error_;
-  class QPushButton* save_;
+  QPushButton* save_;
 };
 
 // Question before something that cannot be undone. `action` names what happens.

@@ -6,9 +6,9 @@
 #include <stdexcept>
 
 #include "Paths.h"
+#include "control/Onvif.h"
 #include "core/TlsTrust.h"
 #include "media/Ffmpeg.h"
-#include "relay/Onvif.h"
 
 namespace relay {
 
@@ -31,6 +31,8 @@ struct Relay::Runtime {
   std::unique_ptr<vss::ingest::FFmpegSource> source;
   std::unique_ptr<Upstream> upstream;
   std::unique_ptr<webrtc::WhepSource> whep;
+  std::shared_ptr<CameraControl> control;
+  std::shared_ptr<Voice> voice;
 
   // Used by the monitoring thread, history also by readers (statMu_).
   std::deque<Sample> history;
@@ -256,8 +258,30 @@ void Relay::startCamera(const Camera& c) {
       r->source->start();
     }
   }
+  if (c.enabled) {
+    r->control = makeControl(c);
+    r->control->start();
+    r->voice = std::make_shared<Voice>([control = r->control](std::string* err) { return control->voice(err); });
+  }
   std::lock_guard lock(mu_);
   cameras_[c.id] = std::move(r);
+}
+
+std::shared_ptr<CameraControl> Relay::makeControl(const Camera& c) const {
+  if (c.inputType == "relay") return std::make_shared<RemoteControl>(c.url, c.relayCamera, c.relayToken, c.verifyTls);
+  ControlConfig k;
+  if (!c.onvifUrl.empty()) k.device = onvif::deviceUrl(c.onvifUrl);
+  k.user = c.onvifUser;
+  k.password = c.onvifPassword;
+  k.profile = c.onvifProfile;
+  k.events = c.onvifEvents;
+  k.talk = c.talk;
+  k.verifyTls = c.verifyTls;
+  if (const auto u = util::Url::parse(c.url); u && c.inputType == "pull" && u->scheme.rfind("rtsp", 0) == 0) {
+    k.stream = c.url;
+    if (k.user.empty()) k.user = u->user, k.password = u->password;
+  }
+  return std::make_shared<LocalControl>(k);
 }
 
 void Relay::stopCamera(const std::string& id) {
@@ -270,6 +294,8 @@ void Relay::stopCamera(const std::string& id) {
     }
   }
   if (!r || !r->config.enabled) return;
+  r->voice->stop();
+  r->control->stop();
   if (r->upstream) r->upstream->stop();
   if (r->source) r->source->stop();
   if (r->whep) r->whep->stop();
@@ -282,7 +308,10 @@ void Relay::stopCamera(const std::string& id) {
   drop(r->stream + "~in", r->secure);
   drop(r->stream, r->audio);
   drop(r->stream, r->rtcAudio);
-  if (const auto s = webrtcServer()) s->kick(r->stream + "~rtc");
+  if (const auto s = webrtcServer()) {
+    s->kick(r->stream + "~rtc");
+    s->kick(r->stream + "~voice");
+  }
   drop(r->stream + "~web", r->packager);
   for (auto& p : r->pushes) {
     hub_.unsubscribe(r->stream, p.get());
@@ -364,6 +393,19 @@ json Relay::findCameras() const {
     from.push_back("127.0.0.1");  // a program on this computer that acts as a camera
   }
   return onvif::discover(from, 2000);
+}
+
+json Relay::askCamera(const json& j) const {
+  if (!j.contains("control")) return onvif::probe(j.value("device", ""), j.value("user", ""), j.value("password", ""), j.value("verify_tls", true));
+  const auto id = j.value("camera", "");
+  const auto old = settings_.camera(id);
+  json c = {{"id", old ? id : "check"}, {"control", j["control"]}, {"input", j.value("input", json::object())}};
+  // Only the address and the login matter here, not whether everything else is filled in already.
+  if (c["input"].value("type", "") != "pull" || !util::Url::parse(c["input"].value("url", ""))) c["input"] = {{"type", "push"}, {"publish_key", "check"}};
+  const auto k = Camera::fromJson(c, old ? &*old : nullptr);
+  const auto u = util::Url::parse(k.url);
+  const bool same = k.onvifUser.empty() && u;
+  return onvif::probe(k.onvifUrl, same ? u->user : k.onvifUser, same ? u->password : k.onvifPassword, k.verifyTls);
 }
 
 // ---------------------------------------------------------------- keys
@@ -531,6 +573,52 @@ bool Relay::webrtcEnd(const std::string& session) {
   return server && server->end(session);
 }
 
+// ---------------------------------------------------------------- control
+
+std::shared_ptr<CameraControl> Relay::control(const std::string& id) const {
+  const auto r = find(id);
+  return r ? r->control : nullptr;
+}
+
+std::shared_ptr<Voice> Relay::voice(const std::string& id) const {
+  const auto r = find(id);
+  return r ? r->voice : nullptr;
+}
+
+std::string Relay::mayControl(const std::string& id, const std::string& token) const {
+  const auto t = settings_.authorize(token, id);
+  return t && t->control ? t->name : "";
+}
+
+std::string Relay::speak(const std::string& id, const std::string& who) {
+  const auto v = voice(id);
+  if (!v) throw std::invalid_argument("There is no camera with the id " + id);
+  const auto session = v->begin(who);
+  event("info", id, who + " speaks through the camera");
+  return session;
+}
+
+webrtc::Server::Answer Relay::webrtcSpeak(const std::string& id, const std::string& sdp, const std::string& who, const std::string& remote, std::vector<std::string> hosts) {
+  const auto server = webrtcServer();
+  if (!server) return {503, "WebRTC is switched off", ""};
+  const auto v = voice(id);
+  if (!v) return {404, "unknown camera", ""};
+  std::string session;
+  try {
+    session = speak(id, who);
+  } catch (const std::invalid_argument& e) {
+    return {409, e.what(), ""};
+  }
+  auto a = server->listen({"live/" + id + "~voice", sdp, remote, webrtcHosts(std::move(hosts)), 0},
+                          [v, session](const webrtc::Codec& c, const uint8_t* d, size_t n) {
+                            const int codec = c.is("opus") ? AV_CODEC_ID_OPUS : c.is("PCMA") ? AV_CODEC_ID_PCM_ALAW : AV_CODEC_ID_PCM_MULAW;
+                            return v->sound(session, codec, c.clock, c.channels, d, n);
+                          },
+                          [v, session] { v->end(session); });
+  if (a.status != 201) v->end(session);
+  return a;
+}
+
 std::shared_ptr<Packager> Relay::packager(const std::string& id) const {
   const auto r = find(id);
   return r ? r->packager : nullptr;
@@ -678,6 +766,8 @@ json Relay::status() const {
       json pushes = json::array();
       for (const auto& p : r->pushes) pushes.push_back(p->status());
       j["push"] = pushes;
+      j["control"] = r->control->status();
+      j["speaker"] = r->voice->status();
     }
     std::lock_guard lock(statMu_);
     j["output_kbps"] = r->history.empty() ? 0 : r->history.back().outKbps;

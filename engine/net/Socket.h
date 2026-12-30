@@ -69,6 +69,8 @@ class TcpSocket {
   void close();
   // Server side TLS handshake. All later traffic of this socket is encrypted.
   bool startTls(ssl_ctx_st* ctx, int timeoutMs, std::string* err);
+  // The same as a client. `caFile`: PEM file with trusted roots, "" does not check the certificate.
+  bool connectTls(const std::string& host, const std::string& caFile, int timeoutMs, std::string* err);
   bool secure() const { return secure_; }
   // TLS 1.3: replaces the traffic keys of both directions without interrupting the connection.
   // False for other connections (their keys last until they reconnect).
@@ -87,6 +89,7 @@ class TcpSocket {
   std::atomic<sock_t> fd_{kInvalidSocket};
   std::string peerIp_;
   int peerPort_ = 0;
+  bool handshake(ssl_ctx_st* ctx, bool server, const std::string& host, int timeoutMs, std::string* err);
   bool sendTls(const char* p, size_t len);
   int recvTls(void* buf, size_t len);
 

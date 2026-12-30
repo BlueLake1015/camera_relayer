@@ -4,9 +4,12 @@ set(CMAKE_AUTORCC ON)
 find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Network)
 
 add_library(relay_ui STATIC
-  src/Api.cpp src/Api.h src/Chart.cpp src/Chart.h src/Dialogs.cpp src/Dialogs.h src/FindDialog.cpp src/FindDialog.h src/Format.cpp src/Format.h
+  src/Api.cpp src/Api.h src/Audio.cpp src/Audio.h src/ControlPanel.cpp src/ControlPanel.h src/Chart.cpp src/Chart.h src/Dialogs.cpp src/Dialogs.h src/FindDialog.cpp src/FindDialog.h src/Format.cpp src/Format.h
   src/MainWindow.cpp src/MainWindow.h src/Pages.cpp src/Pages.h src/Theme.cpp src/Theme.h src/VideoView.cpp src/VideoView.h resources/ui.qrc)
 target_include_directories(relay_ui PUBLIC src)
+if(NOT WIN32)
+  target_link_libraries(relay_ui PRIVATE ${CMAKE_DL_LIBS} m)  # miniaudio loads the sound system itself
+endif()
 target_link_libraries(relay_ui PUBLIC relay_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
 
 add_executable(camera-relayer-ui src/main.cpp)

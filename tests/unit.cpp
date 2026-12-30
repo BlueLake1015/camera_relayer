@@ -196,7 +196,7 @@ static void settings(const fs::path& dir) {
   CHECK(!bad({{"security", {{"rotate_seconds", 1}}}}).empty());
   CHECK(!bad({{"input", {{"type", "relay"}, {"url", "http://10.0.0.1:8080"}, {"camera", "a"}, {"token", "t"}}}}).empty());
 
-  const auto t = s.addToken("vms", {"gate"}, 0), expired = s.addToken("old", {}, 1000);
+  const auto t = s.addToken("vms", {"gate"}, 0, false), expired = s.addToken("old", {}, 1000, false);
   CHECK(s.authorize(t.secret, "gate") && !s.authorize(t.secret, "door") && !s.authorize("", "gate"));
   CHECK(!s.authorize(expired.secret, "gate"));
   CHECK(util::readFile(file)->find(t.secret) == std::string::npos);

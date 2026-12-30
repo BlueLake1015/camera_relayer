@@ -78,6 +78,10 @@ void Theme::apply(QApplication& app, Mode mode) {
     QPushButton[role="primary"] { background: @accent; border-color: @accent; color: @accentText; font-weight: 600; }
     QPushButton[role="primary"]:disabled { background: @sunken; border-color: @line; color: @muted; }
     QPushButton[role="danger"] { color: @danger; }
+    QPushButton[role="arrow"] { padding: 0; font-size: 15px; min-width: 38px; min-height: 32px; }
+    QPushButton[role="arrow"]:pressed, QPushButton#speak:pressed, QPushButton:checked { background: @accent; border-color: @accent; color: @accentText; }
+    QProgressBar { background: @sunken; border: 0; border-radius: 3px; }
+    QProgressBar::chunk { background: @accent; border-radius: 3px; }
     QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox { background: @surface; border: 1px solid @line; border-radius: 6px; padding: 5px 8px; min-height: 20px; selection-background-color: @accent; }
     QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: @accent; }
     QLineEdit:disabled, QComboBox:disabled { color: @muted; background: @page; }

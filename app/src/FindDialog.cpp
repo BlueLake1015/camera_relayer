@@ -124,8 +124,9 @@ void FindDialog::loadStreams() {
   if (address_->text().trimmed().isEmpty()) return error_->setText(tr("Choose a camera or enter its address."));
   load_->setEnabled(false);
   const QJsonObject ask{{"device", address_->text().trimmed()}, {"user", user_->text()}, {"password", password_->text()}, {"verify_tls", verifyTls_->isChecked()}};
-  api_.post(this, "/api/onvif/streams", ask, [this](const QJsonValue& answer) {
+  api_.post(this, "/api/onvif/streams", ask, [this, ask](const QJsonValue& answer) {
     load_->setEnabled(true);
+    control_ = QJsonObject{{"url", answer["url"].toString()}, {"user", ask["user"]}, {"password", ask["password"]}};
     const auto device = answer["device"];
     name_ = found_.isEmpty() ? QStringLiteral("%1 %2").arg(device["manufacturer"].toString(), device["model"].toString()).simplified() : found_;
     for (const QJsonValue p : answer["profiles"].toArray()) {
@@ -133,6 +134,7 @@ void FindDialog::loadStreams() {
       streams_->insertRow(row);
       const auto name = p["name"].toString();
       streams_->setItem(row, 0, cell(name.isEmpty() ? p["token"].toString() : name, p["url"].toString()));
+      streams_->item(row, 0)->setData(Qt::UserRole + 1, p["token"].toString());
       streams_->setItem(row, 1, cell(p["codec"].toString()));
       streams_->setItem(row, 2, cell(p["width"].toInt() ? QStringLiteral("%1 × %2").arg(p["width"].toInt()).arg(p["height"].toInt()) : QString()));
       streams_->setItem(row, 3, cell(p["fps"].toInt() ? QString::number(p["fps"].toInt()) : QString()));
@@ -150,5 +152,6 @@ void FindDialog::choose() {
   const auto rows = streams_->selectionModel()->selectedRows();
   if (rows.isEmpty()) return;
   url_ = streams_->item(rows.first().row(), 0)->data(Qt::UserRole).toString();
+  control_["profile"] = streams_->item(rows.first().row(), 0)->data(Qt::UserRole + 1).toString();
   accept();
 }

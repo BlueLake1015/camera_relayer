@@ -2,6 +2,7 @@
 // WebRTC over HTTP: receivers fetch a camera with WHEP, cameras send with WHIP (RFC 9725). The web
 // server passes the session descriptions on; all media goes through one UDP port.
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -35,6 +36,10 @@ class Server {
   };
   Answer play(const Offer& offer);
   Answer publish(const Offer& offer);
+  // A connection that only brings sound. `sound` gets every packet and returns false to end it;
+  // `ended` is called once, from another thread.
+  using Sound = std::function<bool(const Codec&, const uint8_t*, size_t)>;
+  Answer listen(const Offer& offer, Sound sound, std::function<void()> ended);
   bool end(const std::string& session);
 
   void kick(const std::string& stream);
@@ -47,6 +52,7 @@ class Server {
  private:
   struct Session;
   class Viewer;
+  Answer keep(std::shared_ptr<Session> s, std::string answer);
   std::shared_ptr<Session> begin(const Offer& offer, const Sdp& remote, const std::vector<Media>& media, Peer::Receive receive, std::string* answer);
   std::vector<std::shared_ptr<Session>> sessions() const;
   void receiveLoop();

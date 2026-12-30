@@ -5,12 +5,32 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>Camera</title>
+<link rel="icon" href="icon.svg">
 <link rel="stylesheet" href="watch.css">
 </head>
 <body>
 <main id="stage"></main>
 <p id="message" role="status">Connecting …</p>
-<button id="sound" type="button" hidden>Turn on sound</button>
+<p id="reports" role="status" hidden></p>
+<div id="panel">
+  <p id="problem" role="alert"></p>
+  <div id="positions" hidden>
+    <select id="preset" aria-label="Saved position"></select>
+    <button id="go" type="button">Go there</button>
+  </div>
+  <div id="move" role="group" aria-label="Move the camera" hidden>
+    <button type="button" data-y="1" aria-label="Up">▲</button>
+    <button type="button" data-x="-1" aria-label="Left">◀</button>
+    <button type="button" data-x="1" aria-label="Right">▶</button>
+    <button type="button" data-y="-1" aria-label="Down">▼</button>
+  </div>
+  <div id="zoom" role="group" aria-label="Zoom" hidden>
+    <button type="button" data-zoom="1" aria-label="Zoom in">+</button>
+    <button type="button" data-zoom="-1" aria-label="Zoom out">−</button>
+  </div>
+  <button id="speak" type="button" hidden>Hold to speak</button>
+  <button id="sound" type="button" hidden>Turn on sound</button>
+</div>
 <script src="watch.js" type="module"></script>
 </body>
 </html>
