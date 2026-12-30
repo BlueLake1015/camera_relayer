@@ -1,0 +1,10 @@
+<RCC>
+  <qresource prefix="/">
+    <file>down-light.png</file>
+    <file>down-dark.png</file>
+    <file>up-light.png</file>
+    <file>up-dark.png</file>
+    <file>check-light.png</file>
+    <file>check-dark.png</file>
+  </qresource>
+</RCC>

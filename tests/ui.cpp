@@ -1,0 +1,254 @@
+// Uses the Qt interface against a real relay with a live camera, like a person would:
+//   relay_ui_test <http address> <https address> <password> <folder for pictures>
+//   relay_ui_test --first-start
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDir>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSettings>
+#include <QSpinBox>
+#include <QStandardPaths>
+#include <QTableWidget>
+#include <QTest>
+#include <QTimer>
+#include <iostream>
+
+#include "Common.h"
+#include "Dialogs.h"
+#include "MainWindow.h"
+#include "Theme.h"
+#include "VideoView.h"
+
+static int failures = 0;
+static bool check(bool ok, const QString& text) {
+  std::cout << (ok ? "ok    " : "FAIL  ") << text.toStdString() << std::endl;
+  failures += !ok;
+  return ok;
+}
+template <typename Fn>
+static bool until(Fn fn, int ms = 12000) {
+  return QTest::qWaitFor(fn, ms);
+}
+static QPushButton* button(QWidget* in, const QString& text) {
+  for (auto* b : in->findChildren<QPushButton*>())
+    if (b->text().remove('&') == text && b->isVisibleTo(in)) return b;
+  return nullptr;
+}
+static void click(QWidget* in, const QString& text) {
+  auto* b = button(in, text);
+  if (check(b && b->isEnabled(), "button '" + text + "'")) QTest::mouseClick(b, Qt::LeftButton);
+}
+// Presses a button of the next question.
+static void answer(const QString& text, QString* seen = nullptr) {
+  auto* t = new QTimer;
+  QObject::connect(t, &QTimer::timeout, [t, text, seen, left = 100]() mutable {
+    if (auto* d = qobject_cast<QDialog*>(QApplication::activeModalWidget()))
+      if (auto* b = button(d, text)) {
+        if (auto* m = qobject_cast<QMessageBox*>(d); m && seen) *seen = m->text() + "\n" + m->informativeText();
+        t->deleteLater();
+        t->stop();
+        b->click();
+        return;
+      }
+    if (--left == 0) {
+      check(false, "question with '" + text + "'");
+      t->deleteLater();
+    }
+  });
+  t->start(50);
+}
+static bool shows(QWidget* w, const QString& text) {
+  for (auto* l : w->findChildren<QLabel*>())
+    if (l->isVisibleTo(w) && l->text().contains(text)) return true;
+  return false;
+}
+
+// First start: no relay runs yet, and the interface starts the one next to it. The environment
+// variable CAMERA_RELAYER_DATA has an empty folder with free ports in its settings.
+static int firstStart() {
+  const QDir data(qEnvironmentVariable("CAMERA_RELAYER_DATA"));
+  MainWindow w;
+  w.show();
+  w.connectTo(LocalRelay::url(), {});
+  check(until([&] { return shows(&w, "No relay is running on this computer"); }), "without a relay the interface says so");
+  click(&w, "Start the relay on this computer");
+  check(until([&] { return w.connected(); }, 20000), "the relay was started and signed in to with its first password");
+  check(shows(&w, "No cameras yet"), "a new relay has no cameras");
+  const auto first = LocalRelay::firstPassword();
+  bool changed = false;
+  w.api().post(&w, "/api/password", {{"old", first}, {"new", "my own password"}}, [&](const QJsonValue&) { changed = true; });
+  check(until([&] { return changed; }) && !first.isEmpty() && !data.exists("first-password.txt"), "the file with the first password goes away when it is changed");
+  bool stopped = false;
+  w.api().post(&w, "/api/stop", {}, [&](const QJsonValue&) { stopped = true; });
+  check(until([&] { return stopped; }), "relay stopped");
+  return failures ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+  QApplication app(argc, argv);
+  if (argc == 2 && QByteArray(argv[1]) == "--first-start") {
+    QCoreApplication::setOrganizationName("camera-relayer-test");
+    QCoreApplication::setApplicationName(QStringLiteral("ui-%1").arg(QCoreApplication::applicationPid()));
+    vss::log::init(vss::log::Level::Warn);
+    Theme::apply(app, Theme::Mode::Light);
+    return firstStart();
+  }
+  if (argc < 5) return 2;
+  QCoreApplication::setOrganizationName("camera-relayer-test");
+  QCoreApplication::setApplicationName(QStringLiteral("ui-%1").arg(QCoreApplication::applicationPid()));
+  vss::log::init(vss::log::Level::Warn);
+  const QUrl http(argv[1]), https(argv[2]);
+  const QString password = argv[3];
+  const QDir pictures(argv[4]);
+  Theme::apply(app, Theme::Mode::Light);
+  MainWindow w;
+  w.resize(1280, 900);
+  w.show();
+  const auto picture = [&](const QString& name) {
+    QTest::qWait(150);
+    w.grab().save(pictures.filePath(name + ".png"));
+  };
+
+  // Nothing may block the test: unexpected messages are failures, and so is waiting for too long.
+  QTimer watchdog;
+  QObject::connect(&watchdog, &QTimer::timeout, [seconds = 0]() mutable {
+    if (auto* m = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()); m && m->buttons().size() == 1) {
+      check(false, "message: " + m->text());
+      m->buttons().first()->click();
+    }
+    if (++seconds < 100) return;
+    auto* now = QApplication::activeModalWidget();
+    check(false, "takes too long" + (now ? ", open dialog: " + now->windowTitle() : QString()));
+    _Exit(1);
+  });
+  watchdog.start(1000);
+
+  // ---- sign-in
+  w.connectTo(http, "wrong password");
+  check(until([&] { return shows(&w, "Wrong password"); }), "a wrong password is refused");
+  picture("1-start");
+  w.connectTo(http, password);
+  if (!check(until([&] { return w.connected(); }), "signed in")) return 1;
+
+  // ---- add a camera with the dialog
+  click(&w, "Add camera");
+  CameraDialog* d = nullptr;
+  until([&] { return (d = w.findChild<CameraDialog*>()) != nullptr; });
+  if (!check(d != nullptr, "dialog for a camera")) return 1;
+  auto* id = d->findChild<QLineEdit*>("id");
+  QTest::keyClicks(d->findChild<QLineEdit*>("name"), "Front gate");
+  check(id->text() == "front-gate", "the id follows the name: " + id->text());
+  id->setText("gate");
+  d->findChild<QComboBox*>("type")->setCurrentIndex(1);  // the camera sends
+  d->findChild<QLineEdit*>("publishKey")->setText("gatekey");
+  QTest::qWait(100);
+  d->grab().save(pictures.filePath("2-dialog.png"));
+  QTest::mouseClick(d->findChild<QPushButton*>("save"), Qt::LeftButton);
+  check(until([&] { return !w.relay().camera("gate").isEmpty() && w.cameraPage()->id() == "gate"; }), "the camera is added and shown");
+  std::cout << "CAMERA" << std::endl;  // the script starts the camera now
+
+  check(until([&] { return w.relay().camera("gate")["state"] == "live"; }, 20000), "the camera is live");
+  auto* video = w.cameraPage()->video();
+  const bool moving = until([&] { return video->frames() > 50; }, 15000);
+  check(moving, QStringLiteral("live picture: %1 frames").arg(video->frames()));
+  check(until([&] { return shows(w.cameraPage(), "Checked here") && shows(w.cameraPage(), "Valid"); }, 10000), "the signature is checked in the picture that arrives here");
+  QTest::qWait(6500);  // some data for the charts
+  picture("3-camera");
+  const auto before = video->frames();
+  QTest::qWait(2000);
+  const auto rate = static_cast<double>(video->frames() - before) / 2;
+  check(rate > 20 && rate < 30, QStringLiteral("%1 pictures per second").arg(rate));
+
+  // ---- keys
+  const auto key = [&] { return w.relay().camera("gate").value("keys")["current"]["id"].toInt(); };
+  int k = key();
+  click(w.cameraPage(), "Change key now");
+  check(until([&] { return key() == k + 1; }), "new key");
+  QTest::qWait(1500);
+  check(video->playing(), "the picture goes on");
+  k = key();
+  QString text;
+  answer("Revoke key", &text);
+  click(w.cameraPage(), "Revoke key …");
+  check(text.contains("disconnected"), "revoking asks first");
+  check(until([&] { return key() > k; }), "key revoked");
+  check(until([&] { return video->frames() > 0 && video->frames() < 60 && video->playing(); }, 15000), "the picture comes back with the new key");
+
+  // ---- access tokens
+  w.open("security");
+  QTimer::singleShot(400, [&] {
+    auto* t = QApplication::activeModalWidget();
+    if (!check(t != nullptr, "dialog for a token")) return;
+    t->findChild<QLineEdit*>()->setText("Control room");
+    button(t, "Create token")->click();
+  });
+  click(&w, "Create token …");
+  auto* tokens = w.findChildren<SecurityPage*>().first()->findChildren<QTableWidget*>().first();
+  check(until([&] { return tokens->rowCount() == 1 && tokens->item(0, 0)->text() == "Control room"; }), "access token created");
+  picture("4-security");
+  w.open("camera:gate");
+  check(until([&] {
+    for (auto* e : w.cameraPage()->findChildren<QLineEdit*>())
+      if (e->text().startsWith("rtsps://") && e->text().contains(tokens->item(0, 2)->text())) return true;
+    return false;
+  }), "addresses with the token");
+
+  // ---- settings
+  w.open("settings");
+  auto* settings = w.findChildren<SettingsPage*>().first();
+  auto* name = settings->findChildren<QLineEdit*>().first();
+  until([&] { return !name->text().isEmpty(); });
+  name->setText("North site");
+  picture("5-settings");
+  click(settings, "Save settings");
+  check(until([&] { return w.windowTitle().startsWith("North site"); }), "settings saved");
+  w.open("log");
+  QTest::qWait(500);
+  picture("6-log");
+  w.open("monitor");
+  QTest::qWait(2500);
+  picture("7-monitor");
+  Theme::apply(app, Theme::Mode::Dark);
+  w.open("camera:gate");
+  until([&] { return video->frames() > 50; });
+  QTest::qWait(1500);
+  picture("8-dark");
+
+  // ---- over the network: HTTPS with the certificate of the relay
+  answer("Cancel");
+  w.connectTo(https, password);
+  check(until([&] { return shows(&w, "not trusted"); }), "an unknown relay is not trusted without a question");
+  answer("Trust this relay", &text);
+  w.connectTo(https, password);
+  check(until([&] { return w.connected() && !w.api().local(); }), "connected with HTTPS");
+  check(text.contains("SHA-256"), "the question shows the fingerprint");
+  w.open("camera:gate");
+  check(until([&] { return video->frames() > 30; }, 15000), "live picture over the network connection");
+  w.connectTo(https, password);
+  check(until([&] { return w.connected(); }) && !QApplication::activeModalWidget(), "no question the second time");
+
+  // ---- restart and stop
+  answer("Restart");
+  for (auto* a : w.findChildren<QAction*>())
+    if (a->text().remove('&').startsWith("Restart relay")) a->trigger();
+  check(until([&] { return !w.connected(); }) && until([&] { return w.connected(); }, 20000), "signed in again after a restart of the relay");
+  check(until([&] { return w.relay().camera("gate")["state"] == "live"; }, 15000), "the camera is live again");
+  answer("Remove camera");
+  w.open("camera:gate");
+  click(w.cameraPage(), "Remove");
+  check(until([&] { return w.relay().status["cameras"].toArray().isEmpty(); }), "camera removed");
+  picture("9-empty");
+  answer("Stop");
+  for (auto* a : w.findChildren<QAction*>())
+    if (a->text().remove('&').startsWith("Stop relay")) a->trigger();
+  check(until([&] { return !w.connected(); }) && shows(&w, "stopped"), "relay stopped");
+  QSettings().clear();
+  std::cout << failures << " failures" << std::endl;
+  return failures ? 1 : 0;
+}

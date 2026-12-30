@@ -1,0 +1,132 @@
+#pragma once
+// The relay itself: runs the cameras and the protocol servers, decides who may connect, changes
+// keys when they are due and keeps the numbers for the monitoring page.
+#include <atomic>
+#include <deque>
+#include <functional>
+#include <thread>
+
+#include "hub/StreamHub.h"
+#include "ingest/Source.h"
+#include "net/Socket.h"
+#include "relay/Packager.h"
+#include "relay/PushOutput.h"
+#include "relay/SecureStage.h"
+#include "relay/Settings.h"
+#include "relay/Upstream.h"
+#include "rtmp/RtmpServer.h"
+#include "rtsp/RtspServer.h"
+#include "srt/SrtServer.h"
+
+namespace relay {
+
+struct Event {
+  uint64_t id;
+  int64_t ms;
+  std::string level, camera, text;  // level: info, warn, error
+};
+
+class Relay {
+ public:
+  explicit Relay(fs::path dataDir);  // throws std::runtime_error
+  ~Relay();
+  void start();
+  void stop();
+
+  Settings& settings() { return settings_; }
+  Identity& identity() { return identity_; }
+
+  // ---- administration; std::invalid_argument has a text for the user
+  void putCamera(const json& config, bool create);
+  void removeCamera(const std::string& id);
+  void rotateKeys(const std::string& camera, bool revoke);
+  void rotateSigning();
+  bool importRoot(const std::string& cert, const std::string& key, std::string* err);
+  // Applies what can be changed while running. True if a restart is needed for the rest.
+  bool putServer(const json& config);
+  void changePassword(const std::string& password);
+  void event(const std::string& level, const std::string& camera, const std::string& text);
+
+  // ---- monitoring
+  json status() const;
+  json history(const std::string& camera) const;
+  json viewers() const;
+  std::vector<Event> events(uint64_t after) const;
+
+  // ---- receivers
+  // Checks token and camera; "" or a reason.
+  std::string authorizePlay(const std::string& camera, const std::string& protocol, const std::string& token) const;
+  // Lets an administrator see the picture without an access token, also when RTSP is switched off
+  // for receivers. Valid for a connection within 30 seconds.
+  std::string previewToken(const std::string& camera);
+  json pullInfo(const std::string& camera) const;  // null if unknown
+  std::string sdp(const std::string& camera, const std::string& pushId) const;
+  std::shared_ptr<Packager> packager(const std::string& camera) const;
+  std::shared_ptr<KeyRing> keys(const std::string& camera) const;
+  // HLS and DASH players make single requests; they count as connected for a while.
+  void countHttp(const std::string& camera, const std::string& protocol, const std::string& remote, size_t bytes);
+
+  // Names and addresses this relay is reached by, for the certificate.
+  std::vector<std::string> hostNames() const;
+  void onServerCert(std::function<void(const ServerCert&)> fn);
+  ServerCert serverCert() const;
+
+ private:
+  struct Runtime;
+  struct Sample {
+    int64_t ms;
+    double inKbps, outKbps, fps;
+    int viewers;
+  };
+  struct HttpViewer {
+    std::string camera, protocol, remote;
+    int64_t sinceMs, lastMs;
+    uint64_t bytes;
+  };
+
+  std::shared_ptr<Runtime> find(const std::string& id) const;
+  void startCamera(const Camera& c);
+  void stopCamera(const std::string& id);
+  void startServers();
+  void stopServers();
+  void applyCertificate();
+  void writeTrust();
+  vss::hub::AuthResult authorize(const vss::hub::AuthRequest& r) const;
+  vss::srt::SrtKey srtKey(const std::string& stream, bool publish, const std::map<std::string, std::string>& params) const;
+  void saveKeys(const Runtime& r) const;
+  void newKeys(Runtime& r, bool revoke, const char* why);
+  void loop();
+  void sample();
+
+  const fs::path data_;
+  Vault vault_;
+  Settings settings_;
+  Identity identity_;
+  vss::hub::StreamHub hub_;
+  std::shared_ptr<vss::net::TlsContext> tls_ = std::make_shared<vss::net::TlsContext>();
+  std::function<void(const ServerCert&)> certFn_;
+
+  mutable std::mutex adminMu_;  // one configuration change at a time
+  mutable std::mutex mu_;       // cameras_, servers
+  std::map<std::string, std::shared_ptr<Runtime>> cameras_;
+  std::unique_ptr<vss::rtsp::RtspServer> rtsp_, rtsps_;
+  std::unique_ptr<vss::rtmp::RtmpServer> rtmp_, rtmps_;
+  std::unique_ptr<vss::srt::SrtServer> srt_;
+  json serverErrors_ = json::object();
+
+  mutable std::mutex eventMu_;
+  std::deque<Event> events_;
+  uint64_t nextEvent_ = 1;
+
+  mutable std::mutex statMu_;
+  std::map<std::string, HttpViewer> http_;
+  mutable std::map<std::string, std::pair<std::string, int64_t>> previews_;  // token -> camera, end
+  std::map<std::string, uint64_t> lastBytes_;
+  int64_t lastSampleMs_ = 0;
+
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+  const int64_t startedMs_ = util::nowMs();
+};
+
+}  // namespace relay

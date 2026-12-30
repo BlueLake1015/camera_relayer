@@ -1,0 +1,57 @@
+# Native libraries from deps/ (see scripts/get_deps.sh):
+#   relay_ffmpeg, relay_srt, OpenSSL::SSL, OpenSSL::Crypto
+#   RELAY_SDK, relay_copy_runtime(<target>): puts the DLLs next to a Windows program
+set(RELAY_DEPS_DIR "${PROJECT_SOURCE_DIR}/deps" CACHE PATH "Folder with linux-x64/ and windows-x64/")
+if(WIN32)
+  set(RELAY_SDK "${RELAY_DEPS_DIR}/windows-x64")
+else()
+  set(RELAY_SDK "${RELAY_DEPS_DIR}/linux-x64")
+endif()
+if(NOT EXISTS "${RELAY_SDK}/include/libavformat/avformat.h")
+  message(FATAL_ERROR "Libraries not found in ${RELAY_SDK}. Run scripts/get_deps.sh first.")
+endif()
+
+function(relay_import name file)
+  if(NOT EXISTS "${file}")
+    message(FATAL_ERROR "Missing library ${file}")
+  endif()
+  add_library(relay_dep_${name} UNKNOWN IMPORTED GLOBAL)
+  set_target_properties(relay_dep_${name} PROPERTIES IMPORTED_LOCATION "${file}"
+                        INTERFACE_INCLUDE_DIRECTORIES "${RELAY_SDK}/include")
+endfunction()
+
+foreach(lib avformat avcodec avutil swscale swresample srt ssl crypto)
+  if(MSVC)
+    set(file "${RELAY_SDK}/lib/msvc/${lib}.lib")
+    if(lib MATCHES "^(ssl|crypto)$")
+      set(file "${RELAY_SDK}/lib/msvc/lib${lib}.lib")
+    endif()
+  elseif(WIN32)
+    set(file "${RELAY_SDK}/lib/lib${lib}.dll.a")
+  else()
+    set(file "${RELAY_SDK}/lib/lib${lib}.so")
+  endif()
+  relay_import(${lib} "${file}")
+endforeach()
+
+add_library(relay_ffmpeg INTERFACE)
+target_link_libraries(relay_ffmpeg INTERFACE relay_dep_avformat relay_dep_avcodec relay_dep_avutil
+                      relay_dep_swscale relay_dep_swresample)
+add_library(relay_srt INTERFACE)
+target_link_libraries(relay_srt INTERFACE relay_dep_srt)
+add_library(OpenSSL::Crypto ALIAS relay_dep_crypto)
+add_library(OpenSSL::SSL INTERFACE IMPORTED GLOBAL)
+target_link_libraries(OpenSSL::SSL INTERFACE relay_dep_ssl relay_dep_crypto)
+if(WIN32)
+  target_link_libraries(relay_srt INTERFACE ws2_32)
+  set_property(TARGET relay_dep_crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES ws2_32 crypt32)
+  file(GLOB RELAY_RUNTIME "${RELAY_SDK}/bin/*.dll")
+  list(FILTER RELAY_RUNTIME EXCLUDE REGEX "avdevice")
+endif()
+
+function(relay_copy_runtime target)
+  if(WIN32)
+    add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                       ${RELAY_RUNTIME} "$<TARGET_FILE_DIR:${target}>" VERBATIM)
+  endif()
+endfunction()

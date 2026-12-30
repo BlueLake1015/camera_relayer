@@ -1,0 +1,110 @@
+#pragma once
+// Configuration, kept in <data>/settings.json and edited on the web page. Passwords, keys and
+// addresses with credentials are sealed in the file and masked in everything sent to a browser.
+#include <map>
+#include <mutex>
+#include <optional>
+#include <vector>
+
+#include "security/Vault.h"
+
+namespace relay {
+
+struct PushTarget {
+  std::string id, url, passphrase, streamId;
+  bool verifyTls = true, enabled = true;
+  bool operator==(const PushTarget&) const = default;
+};
+
+struct Camera {
+  std::string id, name;
+  bool enabled = true;
+
+  // Where the video comes from:
+  //   pull   any address FFmpeg reads: rtsp(s), rtmp(s), srt, http(s) with HLS, DASH, FLV, TS or MJPEG, udp, rtp
+  //   push   the camera connects to this relay with RTMP, RTSP or SRT and the publish key
+  //   rtp    RTP or SRTP to a local port, described by an SDP
+  //   relay  another camera relayer
+  std::string inputType = "pull";
+  std::string url, transport = "tcp", sdp;
+  bool verifyTls = true;
+  std::string publishKey, publishPassphrase;
+  std::string relayCamera, relayToken, relayProtocol = "srt";
+  int rtpPort = 0;
+
+  bool encrypt = true;
+  int rotateSeconds = 3600;       // 0: only by hand
+  std::string sign = "relay";     // relay, keep, off
+  std::string verify = "report";  // report, require, off
+
+  bool requireToken = true;
+  std::map<std::string, bool> outputs = {{"rtsp", true}, {"rtmp", true}, {"srt", true}, {"hls", true}, {"dash", true}};
+  double segmentSeconds = 2;
+  std::vector<PushTarget> push;
+
+  bool operator==(const Camera&) const = default;
+
+  json toJson(bool withSecrets) const;  // without: masked, for the web page
+  // `old`: replaces masked values. Throws std::invalid_argument with a text for the user.
+  static Camera fromJson(const json& j, const Camera* old);
+  void check() const;
+};
+
+struct AccessToken {
+  std::string id, name, secret;
+  std::vector<std::string> cameras;  // empty: all
+  int64_t createdMs = 0, expiresMs = 0;
+  bool allows(const std::string& camera, int64_t now) const;
+  json toJson() const;
+};
+
+struct Server {
+  std::string name;                   // of this relay
+  std::string publicHost;             // host name or address in links and in the certificate
+  std::string httpBind = "127.0.0.1", bind;  // `bind` is for all other ports, empty: all addresses
+  std::map<std::string, int> ports = {{"http", 8090}, {"https", 8443}, {"rtsp", 8554}, {"rtsps", 8322}, {"rtmp", 1935}, {"rtmps", 1936}, {"srt", 9000}};
+  int srtLatencyMs = 200;
+  int signingHours = 24;              // life of a signing key, 0: only by hand
+  int certificateDays = 90;           // life of our server certificate
+  std::string certPem, keyPem;        // own server certificate instead of ours
+  std::string trustedRoots;           // PEM: signers and servers accepted in addition to the system's
+  std::string logLevel = "info";
+
+  json toJson(bool withSecrets) const;
+  static Server fromJson(const json& j, const Server* old);
+};
+
+class Settings {
+ public:
+  Settings(const Vault& vault, fs::path file);  // throws std::runtime_error on a damaged file
+
+  Server server() const;
+  std::vector<Camera> cameras() const;
+  std::optional<Camera> camera(const std::string& id) const;
+  std::vector<AccessToken> tokens() const;
+  std::optional<AccessToken> authorize(const std::string& secret, const std::string& camera) const;
+
+  void setServer(Server s);
+  void putCamera(Camera c);
+  void removeCamera(const std::string& id);
+  AccessToken addToken(const std::string& name, std::vector<std::string> cameras, int64_t expiresMs);
+  bool removeToken(const std::string& id);
+  bool checkPassword(const std::string& password) const;
+  bool hasPassword() const;
+  void setPassword(const std::string& password);
+
+ private:
+  void save();  // with the lock held
+
+  const Vault& vault_;
+  const fs::path file_;
+  mutable std::mutex mu_;
+  Server server_;
+  std::vector<Camera> cameras_;
+  std::vector<AccessToken> tokens_;
+  std::string passwordHash_;
+};
+
+inline constexpr const char* kMask = "********";
+
+}  // namespace relay

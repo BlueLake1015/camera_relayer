@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Camera Relayer
+Comment=Relays camera streams encrypted and signed
+Exec=/opt/camera-relayer/bin/camera-relayer-ui
+Icon=/opt/camera-relayer/camera-relayer.png
+Categories=AudioVideo;Video;Network;
+StartupWMClass=camera-relayer-ui

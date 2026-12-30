@@ -1,0 +1,53 @@
+#pragma once
+// Web page, administration API, HLS and DASH delivery and the key service for receivers.
+//
+// There are two listeners. The plain one is for the local computer; from other computers it only
+// serves cameras that are not encrypted. Sign-in, keys and everything else need HTTPS there.
+#include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
+
+#include "relay/Relay.h"
+
+namespace httplib {
+class Server;
+class SSLServer;
+struct Request;
+struct Response;
+}  // namespace httplib
+
+namespace relay {
+
+class WebServer {
+ public:
+  // `control` ends the program (false) or starts it again (true) on request of an administrator.
+  WebServer(Relay& relay, fs::path webRoot, std::function<void(bool restart)> control);
+  ~WebServer();
+  bool start(std::string* err);
+  void stop();
+
+ private:
+  using Req = httplib::Request;
+  using Res = httplib::Response;
+  void routes(httplib::Server& s, bool tls);
+  void media(const Req& req, Res& res, const std::string& protocol, bool tls);
+  bool admin(const Req& req, Res& res) const;
+  bool signedIn(const Req& req) const;
+  void login(const Req& req, Res& res, bool tls);
+
+  Relay& relay_;
+  const fs::path web_;
+  const std::function<void(bool)> control_;
+  std::unique_ptr<httplib::Server> plain_;
+  std::unique_ptr<httplib::SSLServer> secure_;
+  std::vector<std::thread> threads_;
+  std::atomic<int> waiting_{0};
+  std::atomic<bool> stop_{false};
+
+  mutable std::mutex mu_;
+  mutable std::map<std::string, int64_t> sessions_;  // cookie -> last use
+  std::map<std::string, std::pair<int, int64_t>> failures_;  // address -> attempts, last one
+};
+
+}  // namespace relay
