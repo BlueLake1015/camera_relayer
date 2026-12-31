@@ -60,7 +60,7 @@ void RemoteControl::run() {
     for (const auto& x : j["events"]) {
       after = std::max(after, x.value("id", uint64_t{0}));
       CameraEvent e;
-      e.ms = x.value("ms", int64_t{0}), e.kind = x.value("kind", ""), e.text = x.value("text", ""), e.topic = x.value("topic", "");
+      e.ms = x.value("ms", int64_t{0}), e.kind = x.value("kind", ""), e.text = x.value("text", ""), e.topic = x.value("topic", ""), e.source = x.value("source", "");
       e.state = x.contains("active"), e.active = x.value("active", true);
       report(std::move(e));
     }

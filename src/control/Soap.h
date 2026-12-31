@@ -56,5 +56,6 @@ std::string deviceUrl(const std::string& text);
 // Behind a router with port forwarding, cameras report their inner address: keep the one that works.
 std::string sameHost(const std::string& reported, const std::string& reached);
 std::string uuid();
+std::string endpoint(const std::string& id);  // how a device with this id (32 hex digits) is known in discovery
 
 }  // namespace relay::onvif

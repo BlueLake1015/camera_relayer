@@ -21,6 +21,7 @@ struct CameraEvent {
   std::string kind;        // motion, tamper, input, ...: for programs
   std::string text;        // for people
   std::string topic;       // of ONVIF
+  std::string source;      // which rule or input, if the camera says that
   bool state = false;      // has a beginning and an end; otherwise it only happens
   bool active = true;      // beginning or end
   json toJson() const;
@@ -48,7 +49,7 @@ class CameraControl {
   //  "talk":bool,"events":bool,"active":[{"kind","text","since"}],"last_event"}
   json status() const;
   // {"action":"move","x","y","zoom"} with speeds from -1 to 1, to be repeated every second: the
-  // camera stops when nobody does. "stop", "home", "goto" and "delete" with "preset", "save" with "name" and
+  // camera stops when nobody does. With "seconds" it moves for that time, up to 60. "stop", "home", "goto" and "delete" with "preset", "save" with "name" and
   // maybe "preset". Waits for the camera. Throws std::invalid_argument with a text for the user.
   virtual void command(const json& c) = 0;
   virtual std::unique_ptr<VoiceOutput> voice(std::string* err) = 0;  // connects

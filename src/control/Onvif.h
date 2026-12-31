@@ -8,7 +8,7 @@
 namespace relay::onvif {
 
 // WS-Discovery from the given local addresses, at the same time. Blocks for `timeoutMs`.
-// [{"address","url","name","hardware","location"}], sorted by address
+// [{"id","address","url","name","hardware","location"}], sorted by address
 json discover(const std::vector<std::string>& from, int timeoutMs);
 
 // `device`: address of the device service, or a host with or without port.

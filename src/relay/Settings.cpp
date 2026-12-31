@@ -201,10 +201,14 @@ json AccessToken::toJson() const {
   return {{"id", id}, {"name", name}, {"secret", secret}, {"cameras", cameras}, {"created", createdMs}, {"expires", expiresMs}, {"control", control}};
 }
 
+Proof knows(std::string secret) {
+  return [secret = std::move(secret)](const std::string& own) { return crypto::constantTimeEquals(own, secret); };
+}
+
 // ---------------------------------------------------------------- Server
 
 json Server::toJson(bool s) const {
-  return {{"name", name}, {"public_host", publicHost}, {"http_bind", httpBind}, {"bind", bind}, {"ports", ports}, {"srt_latency_ms", srtLatencyMs},
+  return {{"id", id}, {"name", name}, {"public_host", publicHost}, {"http_bind", httpBind}, {"bind", bind}, {"ports", ports}, {"discovery", discovery}, {"srt_latency_ms", srtLatencyMs},
           {"signing_hours", signingHours}, {"certificate_days", certificateDays}, {"tls_cert", certPem}, {"tls_key", s ? keyPem : mask(keyPem)},
           {"trusted_roots", trustedRoots}, {"log_level", logLevel}};
 }
@@ -224,6 +228,7 @@ Server Server::fromJson(const json& j, const Server* old) {
     if (port && name != "srt" && name != "webrtc" && !used.insert(port).second) bad("Port " + std::to_string(port) + " is used twice");
   if (s.ports["srt"] && s.ports["srt"] == s.ports["webrtc"]) bad("SRT and WebRTC cannot use the same UDP port");
   if (!s.ports["https"] && !s.ports["http"]) bad("The web page needs a port");
+  s.discovery = flag(j, "discovery", s.discovery);
   s.srtLatencyMs = static_cast<int>(number(j, "srt_latency_ms", s.srtLatencyMs, 20, 10000, "The SRT latency"));
   s.signingHours = static_cast<int>(number(j, "signing_hours", s.signingHours, 0, 24 * 366, "The life of a signing key"));
   s.certificateDays = static_cast<int>(number(j, "certificate_days", s.certificateDays, 1, 360, "The life of the server certificate"));
@@ -240,6 +245,7 @@ Server Server::fromJson(const json& j, const Server* old) {
 
 Settings::Settings(const Vault& vault, fs::path file) : vault_(vault), file_(std::move(file)) {
   const auto content = util::readFile(file_);
+  server_.id = crypto::hex(crypto::randomBytes(16));
   if (!content) {
     server_.name = util::hostname().substr(0, 40);
     if (server_.name.empty()) server_.name = "relay";
@@ -262,6 +268,8 @@ Settings::Settings(const Vault& vault, fs::path file) : vault_(vault), file_(std
     if (server.contains("tls_key")) server["tls_key"] = open(server["tls_key"], "tls_key");
     Server base;
     base.name = "relay";
+    const auto id = server.value("id", "");
+    base.id = id.size() == 32 && id.find_first_not_of("0123456789abcdef") == id.npos ? id : server_.id;
     server_ = Server::fromJson(server, &base);
     for (json c : j.value("cameras", json::array())) {
       auto& in = c["input"];
@@ -329,12 +337,12 @@ std::vector<AccessToken> Settings::tokens() const {
   return tokens_;
 }
 
-std::optional<AccessToken> Settings::authorize(const std::string& secret, const std::string& camera) const {
+std::optional<AccessToken> Settings::authorize(const Proof& proof, const std::string& camera) const {
   const int64_t now = util::nowMs();
   std::lock_guard lock(mu_);
   std::optional<AccessToken> hit;
   for (const auto& t : tokens_)
-    if (crypto::constantTimeEquals(t.secret, secret) && t.allows(camera, now)) hit = t;
+    if (proof(t.secret) && (camera.empty() ? !t.expiresMs || now < t.expiresMs : t.allows(camera, now))) hit = t;
   return hit;
 }
 
@@ -362,8 +370,14 @@ void Settings::removeCamera(const std::string& id) {
 }
 
 AccessToken Settings::addToken(const std::string& name, std::vector<std::string> cameras, int64_t expiresMs, bool control) {
+  // 95 bits. Only 16 letters and digits, because some video recorders do not take more as a password.
+  static constexpr std::string_view kLetters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  std::string secret;
+  while (secret.size() < 16)
+    for (const char c : crypto::randomBytes(32))
+      if (const auto n = static_cast<uint8_t>(c); n < 4 * kLetters.size() && secret.size() < 16) secret += kLetters[n % kLetters.size()];
   std::lock_guard lock(mu_);
-  tokens_.push_back({crypto::hex(crypto::randomBytes(4)), name, crypto::randomToken(24), std::move(cameras), util::nowMs(), expiresMs, control});
+  tokens_.push_back({crypto::hex(crypto::randomBytes(4)), name, secret, std::move(cameras), util::nowMs(), expiresMs, control});
   save();
   return tokens_.back();
 }

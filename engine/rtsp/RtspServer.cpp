@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/Crypto.h"
+#include "core/Digest.h"
 #include "core/Log.h"
 #include "core/Util.h"
 #include "hub/Sink.h"
@@ -25,6 +26,8 @@ namespace {
 
 constexpr int kRtpMaxPacket = 1400;
 constexpr const char* kServerName = "CameraRelayer/1.0";
+constexpr const char* kRealm = "camera-relayer";
+constexpr const char* kBackchannel = "www.onvif.org/ver20/backchannel";
 constexpr const char* kPublic =
     "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER";
 constexpr const char* kPublicPush =
@@ -253,12 +256,46 @@ class RtspPlaySink : public hub::AsyncSink {
   bool writeErrLogged_ = false;
 };
 
+// Sound from the player. In the SDP it comes after the tracks that are sent.
+struct TrackIn {
+  int channel = -1;  // in the RTSP connection, or
+  std::shared_ptr<net::UdpSocket> rtp, rtcp;
+  int port = 0;
+  std::thread thread;
+  std::atomic<bool> stop{false};
+  std::shared_ptr<RtspServer::Listener> listener;
+
+  void packet(const uint8_t* d, size_t n) const {
+    if (n < 12 || (d[0] >> 6) != 2) return;
+    const int type = d[1] & 0x7F;
+    size_t head = 12 + 4 * static_cast<size_t>(d[0] & 15);
+    if ((d[0] & 0x10) && n >= head + 4) head += 4 + 4 * static_cast<size_t>(d[head + 2] << 8 | d[head + 3]);
+    if ((d[0] & 0x20) && d[n - 1] < n) n -= d[n - 1];
+    if (n > head && (type == 0 || type == 8)) (*listener)(type ? AV_CODEC_ID_PCM_ALAW : AV_CODEC_ID_PCM_MULAW, d + head, n - head);
+  }
+  void listen(std::string from) {
+    if (!rtp || thread.joinable()) return;
+    thread = std::thread([this, from = std::move(from)] {
+      util::setThreadName("rtsp-voice");
+      std::vector<uint8_t> buf(65536);
+      std::string ip;
+      while (!stop)
+        if (const int n = rtp->recvFrom(buf.data(), buf.size(), &ip, nullptr, 200); n > 0 && ip == from) packet(buf.data(), static_cast<size_t>(n));
+    });
+  }
+  ~TrackIn() {
+    stop = true;
+    if (thread.joinable()) thread.join();
+  }
+};
+
 struct Session {
   enum class State { Init, Ready, Playing };
   std::string id, stream, requested, remote, contentBase;
   uint64_t connId = 0;
   std::shared_ptr<net::TcpSocket> conn;
   std::vector<std::shared_ptr<TrackOut>> tracks;  // index = SDP position
+  std::shared_ptr<TrackIn> voice;
   std::shared_ptr<RtspPlaySink> sink;
   State state = State::Init;
   std::atomic<int64_t> lastActivity{0};
@@ -269,7 +306,7 @@ struct Session {
   bool anyTcp() const {
     for (auto& t : tracks)
       if (t && t->tcp) return true;
-    return false;
+    return voice && voice->channel >= 0;
   }
   static const char* stateName(State s) {
     return s == State::Playing ? "playing" : s == State::Ready ? "ready" : "init";
@@ -280,6 +317,9 @@ struct Conn {
   uint64_t id = 0;
   std::shared_ptr<net::TcpSocket> sock;
   std::map<std::string, std::string> authorized;  // requested name -> internal stream
+  const std::string nonce = crypto::hex(crypto::randomBytes(16));  // digest logins are only valid here
+  std::shared_ptr<RtspServer::Listener> listener;  // if the player may speak, through:
+  std::string listenerStream;
   std::shared_ptr<ProbeSink> probe;
   std::string probeStream;
   std::vector<std::string> sessions;
@@ -316,6 +356,8 @@ struct RtspServer::Impl {
   bool pushEnabled = true;
   std::atomic<int> publishers{0};
   std::atomic<uint64_t> totalPublishers{0};
+
+  std::function<Listener(const hub::AuthRequest&)> speak;
 
   net::TcpServer tcp;
   std::atomic<bool> running{false};
@@ -380,12 +422,16 @@ struct RtspServer::Impl {
     }
     std::shared_ptr<RtspPlaySink> sink;
     std::vector<std::shared_ptr<TrackOut>> tracks;
+    std::shared_ptr<TrackIn> voice;
     {
       std::lock_guard<std::mutex> lk(s->mu);
       sink = std::move(s->sink);
       tracks = s->tracks;
+      voice = std::move(s->voice);
       s->state = Session::State::Init;
     }
+    if (voice && voice->port) freePorts(voice->port);
+    voice.reset();
     uint64_t bytes = 0;
     if (sink) {
       hub.unsubscribe(s->stream, sink.get());
@@ -440,17 +486,37 @@ struct RtspServer::Impl {
     return c.sock->sendAll(s.data(), s.size());
   }
 
-  std::map<std::string, std::string> credentials(const proto::Request& q,
-                                                 std::map<std::string, std::string> params) {
-    std::string auth = q.header("authorization");
-    if (auth.size() > 6 && util::toLower(auth.substr(0, 6)) == "basic ") {
+  // Who asks for what, with the login in whatever form it was given.
+  hub::AuthRequest request(Conn& c, const proto::Request& q, const proto::Target& t, hub::Action action) {
+    hub::AuthRequest r;
+    r.action = action;
+    r.protocol = protocol;
+    r.stream = t.stream;
+    r.params = t.params;
+    r.remote = c.sock->peerIp();
+    const std::string auth = q.header("authorization");
+    if (util::toLower(auth.substr(0, 6)) == "basic ") {
       if (auto dec = crypto::base64Decode(util::trim(auth.substr(6)))) {
-        auto c = dec->find(':');
-        params["user"] = dec->substr(0, c);
-        if (c != std::string::npos) params["password"] = dec->substr(c + 1);
+        auto colon = dec->find(':');
+        r.params["user"] = dec->substr(0, colon);
+        if (colon != std::string::npos) r.params["password"] = dec->substr(colon + 1);
       }
+    } else if (auto d = Digest::parse(auth); d && d->nonce == c.nonce) {
+      r.params["user"] = d->user;
+      r.knows = [d = std::move(*d), method = q.method](const std::string& password) { return d.matches(method, password); };
     }
-    return params;
+    return r;
+  }
+
+  int refusal(const hub::AuthRequest& r, const proto::Request& q, const hub::AuthResult& why) {
+    const bool tried = r.knows || r.params.count("password") || r.params.count("token") || r.params.count("key");
+    return !tried || (why.wrongLogin && !q.header("authorization").empty()) ? 401 : 403;
+  }
+
+  // The better login first: players take the first one that they know.
+  static Headers logins(const Conn& c, int code) {
+    if (code != 401) return {};
+    return {{"WWW-Authenticate", Digest::challenge(kRealm, c.nonce)}, {"WWW-Authenticate", std::string("Basic realm=\"") + kRealm + "\""}};
   }
 
   // Authorizes `t` for this connection; returns internal stream name or an RTSP error code.
@@ -459,21 +525,27 @@ struct RtspServer::Impl {
       *internal = it->second;
       return 200;
     }
-    hub::AuthRequest ar;
-    ar.action = hub::Action::Play;
-    ar.protocol = protocol;
-    ar.stream = t.stream;
-    ar.params = credentials(q, t.params);
-    ar.remote = c.sock->peerIp();
+    const auto ar = request(c, q, t, hub::Action::Play);
     auto res = hub.authorize(ar);
     if (!res.allowed) {
       LOGI("rtsp", "play of '{}' denied for {}: {}", t.stream, ar.remote, res.reason);
-      return ar.params.empty() ? 401 : 403;
+      return refusal(ar, q, res);
     }
     *internal = res.stream.empty() ? t.stream : res.stream;
     c.authorized[t.stream] = *internal;
     return 200;
   }
+
+  // True if the request is only valid with sound from the player.
+  static bool wantsToSpeak(const proto::Request& q) { return q.header("require").find(kBackchannel) != std::string::npos; }
+  bool maySpeak(Conn& c, const proto::Request& q, const proto::Target& t) {
+    if (c.listenerStream != t.stream) c.listener.reset();
+    c.listenerStream = t.stream;
+    if (!c.listener && speak)
+      if (auto fn = speak(request(c, q, t, hub::Action::Play))) c.listener = std::make_shared<Listener>(std::move(fn));
+    return c.listener != nullptr;
+  }
+  bool refuseSpeaking(Conn& c, const proto::Request& q) { return reply(c, q, 551, {{"Unsupported", kBackchannel}}); }
 
   void ensureProbe(Conn& c, const std::string& stream) {
     if (c.probe && c.probeStream == stream) return;
@@ -512,9 +584,9 @@ struct RtspServer::Impl {
     if (!t) return reply(c, q, 404);
     std::string internal;
     int code = authorize(c, q, *t, &internal);
-    if (code != 200)
-      return reply(c, q, code,
-                   code == 401 ? Headers{{"WWW-Authenticate", "Basic realm=\"camera-relayer\""}} : Headers{});
+    if (code != 200) return reply(c, q, code, logins(c, code));
+    const bool voice = wantsToSpeak(q);
+    if (voice && !maySpeak(c, q, *t)) return refuseSpeaking(c, q);
     ensureProbe(c, internal);
     auto st = waitLive(internal);
     if (!st) {
@@ -523,6 +595,9 @@ struct RtspServer::Impl {
     }
     std::string sdp = buildSdp(*st->info(), internal);
     if (sdp.empty()) return reply(c, q, 415);
+    if (voice)
+      sdp += "m=audio 0 RTP/AVP 0 8\r\na=control:streamid=" + std::to_string(playableTracks(*st->info()).size()) +
+             "\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=sendonly\r\n";
     return reply(c, q, 200, {{"Content-Base", contentBase(c, *t)}}, sdp, "application/sdp");
   }
 
@@ -540,9 +615,7 @@ struct RtspServer::Impl {
     } else {
       std::string internal;
       int code = authorize(c, q, *t, &internal);
-      if (code != 200)
-        return reply(c, q, code,
-                     code == 401 ? Headers{{"WWW-Authenticate", "Basic realm=\"camera-relayer\""}} : Headers{});
+      if (code != 200) return reply(c, q, code, logins(c, code));
       ensureProbe(c, internal);
       auto st = waitLive(internal);
       if (!st) return reply(c, q, 404);
@@ -574,6 +647,7 @@ struct RtspServer::Impl {
     std::string transport;
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->state == Session::State::Playing) return reply(c, q, 455);
+    if (k == static_cast<int>(s->tracks.size()) && (c.listener || wantsToSpeak(q))) return setupVoice(c, q, *t, *tp, *s);
     if (k >= static_cast<int>(s->tracks.size())) return reply(c, q, 404);
     if (tp->tcp) {
       tr->tcp = true;
@@ -609,6 +683,28 @@ struct RtspServer::Impl {
                   {"Session", s->id + ";timeout=" + std::to_string(timeoutS)}});
   }
 
+  bool setupVoice(Conn& c, const proto::Request& q, const proto::Target& t, const proto::Transport& tp, Session& s) {
+    if (!maySpeak(c, q, t)) return refuseSpeaking(c, q);
+    auto in = std::make_shared<TrackIn>();
+    in->listener = c.listener;
+    std::string transport;
+    if (tp.tcp) {
+      in->channel = tp.ch0 >= 0 ? tp.ch0 : 2 * static_cast<int>(s.tracks.size());
+      transport = "RTP/AVP/TCP;unicast;interleaved=" + std::to_string(in->channel) + "-" + std::to_string(tp.ch1 >= 0 ? tp.ch1 : in->channel + 1);
+    } else {
+      auto pp = allocPorts();
+      if (!pp) return reply(c, q, 453);
+      in->rtp = pp->rtp, in->rtcp = pp->rtcp, in->port = pp->port;
+      transport = "RTP/AVP;unicast;client_port=" + std::to_string(tp.clientRtp) + "-" + std::to_string(tp.clientRtp + 1) +
+                  ";server_port=" + std::to_string(pp->port) + "-" + std::to_string(pp->port + 1);
+    }
+    if (s.voice && s.voice->port) freePorts(s.voice->port);
+    s.voice = std::move(in);
+    s.state = Session::State::Ready;
+    s.touch();
+    return reply(c, q, 200, {{"Transport", transport}, {"Session", s.id + ";timeout=" + std::to_string(timeoutS)}});
+  }
+
   bool onPlay(Conn& c, const proto::Request& q) {
     auto s = findSession(sessionHeader(q));
     if (!s) return reply(c, q, 454);
@@ -618,13 +714,15 @@ struct RtspServer::Impl {
       std::lock_guard<std::mutex> lk(s->mu);
       bool any = false;
       for (auto& t : s->tracks) any = any || t;
-      if (!any) return reply(c, q, 455);
+      if (!any && !s->voice) return reply(c, q, 455);
+      if (s->voice) s->voice->listen(c.sock->peerIp());
       for (auto& t : s->tracks) {
         if (!t) continue;
         if (!rtpInfo.empty()) rtpInfo += ",";
         rtpInfo += "url=" + s->contentBase + "streamid=" + std::to_string(t->k) +
                    ";seq=" + std::to_string(t->nextSeq.load() & 0xFFFF);
       }
+      if (!any) s->state = Session::State::Playing;  // only wants to speak
       if (s->state != Session::State::Playing) {
         newSink = std::make_shared<RtspPlaySink>(s->id, s->remote, s->tracks,
                                                  s->anyTcp() ? s->conn : nullptr);
@@ -659,6 +757,7 @@ struct RtspServer::Impl {
     auto s = findSession(sessionHeader(q));
     if (!s) return reply(c, q, 454);
     teardown(s, "teardown");
+    c.listener.reset();  // ends speaking
     return reply(c, q, 200, {{"Session", s->id}});
   }
 
@@ -678,7 +777,10 @@ struct RtspServer::Impl {
     if (q.version.rfind("RTSP/1.", 0) != 0) return reply(c, q, 505);
     LOGT("rtsp", "{} {} {}", c.sock->peer(), q.method, q.url);
     const std::string& m = q.method;
-    if (m == "OPTIONS") return reply(c, q, 200, {{"Public", pushEnabled ? kPublicPush : kPublic}});
+    if (m == "OPTIONS") {
+      if (auto s = findSession(sessionHeader(q))) s->touch();  // some players keep a session alive with it
+      return reply(c, q, 200, {{"Public", pushEnabled ? kPublicPush : kPublic}});
+    }
     if (m == "DESCRIBE") return onDescribe(c, q);
     if (m == "SETUP") return onSetup(c, q);
     if (m == "PLAY") return onPlay(c, q);
@@ -755,16 +857,12 @@ struct RtspServer::Impl {
     if (!t || t->stream.empty()) return reply(c, q, 404);
     if (util::toLower(q.header("content-type")).find("application/sdp") == std::string::npos || q.body.empty())
       return reply(c, q, 415);
-    hub::AuthRequest ar;
-    ar.action = hub::Action::Publish;
-    ar.protocol = protocol;
-    ar.stream = t->stream;
-    ar.params = credentials(q, t->params);
-    ar.remote = c.sock->peerIp();
+    const auto ar = request(c, q, *t, hub::Action::Publish);
     auto res = hub.authorize(ar);
     if (!res.allowed) {
-      LOGW("rtsp", "[{}] publish '{}' denied: {}", c.sock->peer(), t->stream, res.reason);
-      return reply(c, q, ar.params.empty() ? 401 : 403);
+      const int code = refusal(ar, q, res);
+      if (code != 401) LOGW("rtsp", "[{}] publish '{}' denied: {}", c.sock->peer(), t->stream, res.reason);
+      return reply(c, q, code, logins(c, code));
     }
     const std::string stream = res.stream.empty() ? t->stream : res.stream;
     int port = freeLoopbackPort();
@@ -966,9 +1064,17 @@ struct RtspServer::Impl {
           break;
         }
         buf.erase(0, r.consumed);
-        if (r.status == proto::ParseStatus::Interleaved) {  // RTCP receiver reports
+        if (r.status == proto::ParseStatus::Interleaved) {  // RTCP receiver reports, or sound
           for (auto& id : c.sessions)
-            if (auto s = findSession(id)) s->touch();
+            if (auto s = findSession(id)) {
+              s->touch();
+              std::shared_ptr<TrackIn> voice;
+              {
+                std::lock_guard<std::mutex> lk(s->mu);
+                if (s->state == Session::State::Playing) voice = s->voice;
+              }
+              if (voice && voice->channel == r.channel) voice->packet(reinterpret_cast<const uint8_t*>(r.payload.data()), r.payload.size());
+            }
           continue;
         }
         if (r.status == proto::ParseStatus::Garbage) continue;
@@ -1081,6 +1187,14 @@ void RtspServer::stop() {
   }
   for (auto& s : rest) d.teardown(s, "server stop");
   LOGI("rtsp", "RTSP server stopped");
+}
+
+void RtspServer::onSpeak(std::function<Listener(const hub::AuthRequest&)> fn) { impl_->speak = std::move(fn); }
+
+std::shared_ptr<net::TcpSocket> RtspServer::tunnel(const std::string& peer, const std::string& cipher) {
+  if (!impl_->running) return nullptr;
+  auto [inner, outer] = net::TcpSocket::pair(peer, cipher);
+  return inner && impl_->tcp.adopt(inner) ? outer : nullptr;
 }
 
 int RtspServer::updateKeys() { return impl_->running ? impl_->tcp.updateKeys() : 0; }

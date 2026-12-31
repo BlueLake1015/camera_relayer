@@ -30,14 +30,17 @@ struct AuthRequest {
   std::string stream;                          // normalized stream name
   std::map<std::string, std::string> params;   // query / streamid params (key, token, ...)
   std::string remote;                          // client ip
+  // With a digest login: whether the client knows this password, which it does not say.
+  std::function<bool(const std::string& password)> knows;
 };
 
 struct AuthResult {
   bool allowed = true;
   std::string reason;
   std::string stream;  // optional rewritten stream name (empty = unchanged)
+  bool wrongLogin = false;  // denied because of it, another one may be accepted
   static AuthResult allow() { return {}; }
-  static AuthResult deny(std::string why) { return {false, std::move(why), {}}; }
+  static AuthResult deny(std::string why, bool wrongLogin = false) { return {false, std::move(why), {}, wrongLogin}; }
 };
 
 class Stream {

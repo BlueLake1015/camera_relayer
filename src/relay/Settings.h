@@ -1,6 +1,7 @@
 #pragma once
 // Configuration, kept in <data>/settings.json and edited on the web page. Passwords, keys and
 // addresses with credentials are sealed in the file and masked in everything sent to a browser.
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -66,11 +67,17 @@ struct AccessToken {
   json toJson() const;
 };
 
+// Whether somebody knows a secret. With a digest login they prove it without sending it.
+using Proof = std::function<bool(const std::string& secret)>;
+Proof knows(std::string secret);  // was sent as it is
+
 struct Server {
+  std::string id;                     // 32 hex digits, made once: tells relays apart
   std::string name;                   // of this relay
   std::string publicHost;             // host name or address in links and in the certificate
   std::string httpBind = "127.0.0.1", bind;  // `bind` is for all other ports, empty: all addresses
-  std::map<std::string, int> ports = {{"http", 8090}, {"https", 8443}, {"rtsp", 8554}, {"rtsps", 8322}, {"rtmp", 1935}, {"rtmps", 1936}, {"srt", 9000}, {"webrtc", 8189}};
+  std::map<std::string, int> ports = {{"http", 8090}, {"https", 8443}, {"rtsp", 8554}, {"rtsps", 8322}, {"rtmp", 1935}, {"rtmps", 1936}, {"srt", 9000}, {"webrtc", 8189}, {"onvif", 8899}};
+  bool discovery = true;              // answers when programs search the network for ONVIF cameras
   int srtLatencyMs = 200;
   int signingHours = 24;              // life of a signing key, 0: only by hand
   int certificateDays = 90;           // life of our server certificate
@@ -90,7 +97,9 @@ class Settings {
   std::vector<Camera> cameras() const;
   std::optional<Camera> camera(const std::string& id) const;
   std::vector<AccessToken> tokens() const;
-  std::optional<AccessToken> authorize(const std::string& secret, const std::string& camera) const;
+  // The access token that allows a camera, or, without `camera`, any that is still valid.
+  std::optional<AccessToken> authorize(const Proof& proof, const std::string& camera = {}) const;
+  std::optional<AccessToken> authorize(const std::string& secret, const std::string& camera) const { return authorize(knows(secret), camera); }
 
   void setServer(Server s);
   void putCamera(Camera c);

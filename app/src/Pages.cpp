@@ -364,7 +364,7 @@ CameraPage::CameraPage(Api& api, Relay& relay) : Page(api, relay) {
   a->addWidget(newLabel(tr("Access token"), "muted"), 0, 0);
   a->addWidget(token_, 0, 1, Qt::AlignLeft);
   connect(token_, &QComboBox::currentIndexChanged, this, &CameraPage::updateAddresses);
-  constexpr int kAddresses = 7;
+  constexpr int kAddresses = 8;
   for (int i = 0; i < kAddresses; ++i) {
     auto* name = new QLabel;
     auto* line = new QLineEdit;
@@ -538,6 +538,14 @@ void CameraPage::loadAddresses() {
   }, [](const QString&) {});
 }
 
+// Of one camera, or without `id` of a device with all of them. Empty if it is switched off.
+static QString onvifAddress(const Relay& relay, const Api& api, const QString& id = {}) {
+  const int port = relay.status["ports"]["onvif"].toInt();
+  QString host = relay.status["public_host"].toString();
+  if (host.isEmpty()) host = api.base().host();
+  return port ? QStringLiteral("http://%1:%2/onvif/%3device_service").arg(host).arg(port).arg(id.isEmpty() ? QString() : "camera/" + id + "/") : QString();
+}
+
 void CameraPage::updateAddresses() {
   const auto c = relay_.camera(id_);
   if (c.isEmpty()) return;
@@ -563,6 +571,8 @@ void CameraPage::updateAddresses() {
     // Behind #, so that the token is not sent to the server with the address.
     list.append({tr("Browser"), base + "/watch.html#camera=" + id_ + (needsToken ? "&token=" + token : QString())});
   }
+  const auto onvif = onvifAddress(relay_, api_, id_);
+  if (out["rtsp"].toBool() && !onvif.isEmpty()) list.append({"ONVIF", onvif});
   add("hls", "HLS", "https", "https://%1:%2/hls/" + id_ + "/index.m3u8" + query);
   add("dash", "DASH", "https", "https://%1:%2/dash/" + id_ + "/manifest.mpd" + query);
   for (int i = 0; i < addresses_.size(); ++i) {
@@ -579,8 +589,11 @@ void CameraPage::updateAddresses() {
     copy_[i]->setEnabled(!needsToken || !tokens_.isEmpty());
   }
   token_->setEnabled(needsToken && tokens_.size() > 0);
-  addressHint_->setText(needsToken && tokens_.isEmpty() ? tr("Receivers need an access token. Create one under Keys and access.")
-                        : encrypted && out["srt"].toBool() ? tr("The SRT passphrase changes with the key. Open connections stay open, and another camera relayer gets the new keys by itself.") : QString());
+  QStringList hints;
+  if (needsToken && tokens_.isEmpty()) hints << tr("Receivers need an access token. Create one under Keys and access.");
+  else if (encrypted && out["srt"].toBool()) hints << tr("The SRT passphrase changes with the key. Open connections stay open, and another camera relayer gets the new keys by itself.");
+  if (out["rtsp"].toBool() && !onvif.isEmpty()) hints << tr("ONVIF is for video management systems: any user name, and the access token as the password.");
+  addressHint_->setText(hints.join(' '));
 }
 
 void CameraPage::refresh() {
@@ -682,7 +695,28 @@ SecurityPage::SecurityPage(Api& api, Relay& relay) : Page(api, relay) {
   row->addWidget(remove_);
   row->addStretch();
   t->addLayout(row);
+  vms_ = new QWidget;
+  auto* vl = new QGridLayout(vms_);
+  vl->setContentsMargins(0, 8, 0, 0);
+  vl->setColumnStretch(1, 1);
+  vmsAddress_ = new QLineEdit;
+  vmsAddress_->setObjectName("vmsAddress");
+  vmsAddress_->setReadOnly(true);
+  vmsAddress_->setProperty("role", "address");
+  vmsAddress_->setAccessibleName(tr("ONVIF address of all cameras"));
+  auto* copyAddress = button(tr("Copy"));
+  vl->addWidget(newLabel(tr("Video management systems (ONVIF)"), "muted"), 0, 0);
+  vl->addWidget(vmsAddress_, 0, 1);
+  vl->addWidget(copyAddress, 0, 2);
+  auto* vh = newLabel(tr("One device with all cameras that the token allows. Any user name, and the token as the password. Programs that expect a device for each camera find those addresses on the pages of the cameras."), "muted");
+  vh->setWordWrap(true);
+  vl->addWidget(vh, 1, 0, 1, 3);
+  t->addWidget(vms_);
   v->addWidget(card(t));
+  connect(copyAddress, &QPushButton::clicked, this, [this] {
+    QGuiApplication::clipboard()->setText(vmsAddress_->text());
+    emit message(tr("%1 address copied").arg("ONVIF"));
+  });
   connect(create, &QPushButton::clicked, this, &SecurityPage::createToken);
   connect(copy_, &QPushButton::clicked, this, &SecurityPage::copyToken);
   connect(remove_, &QPushButton::clicked, this, &SecurityPage::removeToken);
@@ -773,6 +807,9 @@ void SecurityPage::refresh() {
                  end <= 0 ? Cell{tr("Unlimited")} : end < relay_.now() ? Cell{tr("Expired"), Level::Critical} : Cell{dayText(end)}});
   }
   fillTable(table_, rows);
+  const auto onvif = onvifAddress(relay_, api_);
+  vms_->setVisible(!onvif.isEmpty());
+  if (vmsAddress_->text() != onvif) vmsAddress_->setText(onvif);
   const auto id = relay_.status["identity"].toObject();
   const auto signing = id["signing"].toObject(), root = id["root"].toObject(), server = id["server"].toObject();
   const int hours = relay_.status["signing_hours"].toInt();
@@ -923,12 +960,14 @@ SettingsPage::SettingsPage(Api& api, Relay& relay) : Page(api, relay) {
 
   f = section(tr("Ports"));
   const QPair<QString, QString> ports[] = {{"https", tr("HTTPS: this program, HLS, DASH, keys")}, {"http", tr("HTTP, only for this computer")}, {"rtsps", "RTSPS"}, {"rtsp", "RTSP"},
-                                           {"rtmps", "RTMPS"}, {"rtmp", "RTMP"}, {"srt", "SRT (UDP)"}, {"webrtc", "WebRTC (UDP)"}};
+                                           {"rtmps", "RTMPS"}, {"rtmp", "RTMP"}, {"srt", "SRT (UDP)"}, {"webrtc", "WebRTC (UDP)"}, {"onvif", tr("ONVIF, for video management systems")}};
   for (const auto& [id, text] : ports) {
     auto* s = spin(0, 65535, {}, tr("Off"));
     ports_.append({id, s});
     f->addRow(text, s);
   }
+  f->addRow("", newHint(tr("ONVIF without encryption: names, events and movements can be read in the network, but not the passwords. The video of encrypted cameras stays encrypted. If all your systems know HTTPS, switch it off: ONVIF is on the HTTPS port as well.")));
+  f->addRow("", discovery_ = new QCheckBox(tr("Can be found when programs search the network for ONVIF cameras")));
   f->addRow(tr("Listen on address"), bind_ = new QLineEdit);
   bind_->setPlaceholderText(tr("All"));
   f->addRow(tr("Listen on address for HTTP"), httpBind_ = new QLineEdit);
@@ -1013,6 +1052,7 @@ void SettingsPage::opened() {
     bind_->setText(loaded_["bind"].toString());
     httpBind_->setText(loaded_["http_bind"].toString());
     for (const auto& [id, s] : ports_) s->setValue(loaded_["ports"][id].toInt());
+    discovery_->setChecked(loaded_["discovery"].toBool());
     latency_->setValue(loaded_["srt_latency_ms"].toInt());
     signing_->setValue(loaded_["signing_hours"].toInt());
     certificate_->setValue(loaded_["certificate_days"].toInt());
@@ -1053,7 +1093,7 @@ void SettingsPage::save() {
   for (const auto& [id, s] : ports_) ports[id] = s->value();
   QByteArray roots;
   for (const auto& c : roots_) roots += c.toPem();
-  const QJsonObject body{{"name", name_->text()}, {"public_host", host_->text()}, {"bind", bind_->text()}, {"http_bind", httpBind_->text()}, {"ports", ports}, {"srt_latency_ms", latency_->value()},
+  const QJsonObject body{{"name", name_->text()}, {"public_host", host_->text()}, {"bind", bind_->text()}, {"http_bind", httpBind_->text()}, {"ports", ports}, {"discovery", discovery_->isChecked()}, {"srt_latency_ms", latency_->value()},
                          {"signing_hours", signing_->value()}, {"certificate_days", certificate_->value()}, {"trusted_roots", QString::fromLatin1(roots)}, {"tls_cert", certPem_}, {"tls_key", keyPem_},
                          {"log_level", log_->currentData().toString()}};
   api_.put(this, "/api/settings", body, [this, ports](const QJsonValue& r) {

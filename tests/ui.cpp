@@ -19,6 +19,8 @@
 #include <QTableWidget>
 #include <QTest>
 #include <QTimer>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <iostream>
 
 #include "Audio.h"
@@ -301,6 +303,12 @@ int main(int argc, char** argv) {
       if (e->text().contains("/watch.html#camera=gate&token=" + tokens->item(0, 2)->text())) return true;
     return false;
   }), "address for a browser");
+  check(until([&] {
+    for (auto* e : page->findChildren<QLineEdit*>())
+      if (e->text().startsWith("http://") && e->text().endsWith("/onvif/camera/gate/device_service")) return true;
+    return false;
+  }) && w.findChild<QLineEdit*>("vmsAddress")->text().endsWith("/onvif/device_service"), "addresses for video management systems");
+  if (auto* area = page->findChild<QScrollArea*>()) area->verticalScrollBar()->setValue(area->verticalScrollBar()->maximum());
   picture("5-addresses");
 
   // ---- settings

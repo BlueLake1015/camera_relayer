@@ -161,12 +161,48 @@ std::vector<std::string> localAddresses() {
   return out;
 }
 
+std::string localAddressFor(const std::string& remote) {
+  initSockets();
+  sockaddr_in to{}, own{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(9);
+  if (inet_pton(AF_INET, remote.c_str(), &to.sin_addr) != 1) return {};
+  const sock_t fd = static_cast<sock_t>(::socket(AF_INET, SOCK_DGRAM, 0));
+  if (fd == kInvalidSocket) return {};
+  socklen_t len = sizeof(own);
+  // Nothing is sent: this only looks up the route.
+  const bool ok = ::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0 && getsockname(fd, reinterpret_cast<sockaddr*>(&own), &len) == 0;
+  VSS_CLOSESOCK(fd);
+  return ok ? addressText(&own, sizeof(own)) : "";
+}
+
 // ---------------------------------------------------------------- TcpSocket
 
 TcpSocket::TcpSocket(sock_t fd, std::string ip, int port)
     : fd_(fd), peerIp_(std::move(ip)), peerPort_(port) {}
 
 TcpSocket::~TcpSocket() { close(); }
+
+std::pair<std::shared_ptr<TcpSocket>, std::shared_ptr<TcpSocket>> TcpSocket::pair(const std::string& peer, const std::string& cipher) {
+  TcpListener listener;
+  if (!listener.listen("127.0.0.1", 0, 4)) return {};
+  auto outside = std::make_shared<TcpSocket>();
+  if (!outside->connect("127.0.0.1", listener.port(), 2000)) return {};
+  sockaddr_in own{};
+  socklen_t len = sizeof(own);
+  if (getsockname(outside->fd_, reinterpret_cast<sockaddr*>(&own), &len) != 0) return {};
+  for (int i = 0; i < 4; ++i) {
+    std::shared_ptr<TcpSocket> inside(listener.accept(2000));
+    if (!inside) break;
+    if (inside->peerPort_ != ntohs(own.sin_port)) continue;  // another program was faster
+    inside->peerIp_ = peer;
+    inside->outerCipher_ = cipher;
+    inside->setNoDelay(true);
+    outside->setNoDelay(true);
+    return {std::move(inside), std::move(outside)};
+  }
+  return {};
+}
 
 bool TcpSocket::connect(const std::string& host, int port, int timeoutMs) {
   initSockets();
@@ -459,7 +495,7 @@ bool TcpSocket::updateKeys() {
 
 std::string TcpSocket::tlsInfo() const {
   std::lock_guard<std::mutex> lk(sslMu_);
-  return ssl_ ? std::string(SSL_get_version(ssl_)) + " " + SSL_get_cipher_name(ssl_) : "";
+  return ssl_ ? std::string(SSL_get_version(ssl_)) + " " + SSL_get_cipher_name(ssl_) : outerCipher_;
 }
 
 // ---------------------------------------------------------------- TcpListener
@@ -522,11 +558,15 @@ void TcpListener::close() {
 
 // ---------------------------------------------------------------- UdpSocket
 
-bool UdpSocket::bind(const std::string& addr, int port) {
+bool UdpSocket::bind(const std::string& addr, int port, bool shared) {
   initSockets();
   close();
   sock_t fd = static_cast<sock_t>(::socket(AF_INET, SOCK_DGRAM, 0));
   if (fd == kInvalidSocket) return false;
+  if (shared) {
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+  }
   sockaddr_in sa{};
   sa.sin_family = AF_INET;
   sa.sin_port = htons(static_cast<uint16_t>(port));
@@ -555,6 +595,12 @@ bool UdpSocket::setMulticastInterface(const std::string& ip) {
   in_addr a{};
   if (fd_ == kInvalidSocket || inet_pton(AF_INET, ip.c_str(), &a) != 1) return false;
   return setsockopt(fd_, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&a), sizeof(a)) == 0;
+}
+
+bool UdpSocket::joinMulticast(const std::string& group, const std::string& ip) {
+  ip_mreq m{};
+  if (fd_ == kInvalidSocket || inet_pton(AF_INET, group.c_str(), &m.imr_multiaddr) != 1 || inet_pton(AF_INET, ip.c_str(), &m.imr_interface) != 1) return false;
+  return setsockopt(fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&m), sizeof(m)) == 0;
 }
 
 bool UdpSocket::sendTo(const std::string& ip, int port, const void* data, size_t len) {
@@ -611,33 +657,40 @@ void TcpServer::acceptLoop() {
     auto s = listener_.accept(250);
     reap(false);
     if (!s) continue;
-    if (connections() >= max_) {
-      if (refused_++ % 1000 == 0) LOGW("net", "{}: connection limit of {} reached", name_, max_);
-      continue;
-    }
-    std::shared_ptr<TcpSocket> sock(std::move(s));
-    sock->setNoDelay(true);
-    auto conn = std::make_unique<Conn>();
-    Conn* c = conn.get();
-    c->sock = sock;
-    std::lock_guard<std::mutex> lk(mu_);
-    c->th = std::thread([this, c] {
-      util::setThreadName(name_.c_str());
-      try {
-        std::string err;
-        const auto ctx = tls_ ? tls_->current() : nullptr;
-        if (tls_ && (!ctx || !c->sock->startTls(ctx.get(), 10000, &err)))
-          LOGI("net", "{}: TLS handshake with {} failed: {}", name_, c->sock->peerIp(), err);
-        else
-          handler_(c->sock);
-      } catch (const std::exception& e) {
-        LOGE("net", "{} handler error: {}", name_, e.what());
-      }
-      c->sock->close();
-      c->done = true;
-    });
-    conns_.push_back(std::move(conn));
+    add(std::move(s), tls_);
   }
+}
+
+bool TcpServer::adopt(std::shared_ptr<TcpSocket> sock) { return running_ && add(std::move(sock), nullptr); }
+
+bool TcpServer::add(std::shared_ptr<TcpSocket> sock, std::shared_ptr<TlsContext> tls) {
+  if (connections() >= max_) {
+    if (refused_++ % 1000 == 0) LOGW("net", "{}: connection limit of {} reached", name_, max_);
+    return false;
+  }
+  sock->setNoDelay(true);
+  auto conn = std::make_unique<Conn>();
+  Conn* c = conn.get();
+  c->sock = std::move(sock);
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!running_) return false;  // stop() has ended the others already
+  c->th = std::thread([this, c, tls] {
+    util::setThreadName(name_.c_str());
+    try {
+      std::string err;
+      const auto ctx = tls ? tls->current() : nullptr;
+      if (tls && (!ctx || !c->sock->startTls(ctx.get(), 10000, &err)))
+        LOGI("net", "{}: TLS handshake with {} failed: {}", name_, c->sock->peerIp(), err);
+      else
+        handler_(c->sock);
+    } catch (const std::exception& e) {
+      LOGE("net", "{} handler error: {}", name_, e.what());
+    }
+    c->sock->close();
+    c->done = true;
+  });
+  conns_.push_back(std::move(conn));
+  return true;
 }
 
 void TcpServer::reap(bool all) {

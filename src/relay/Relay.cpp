@@ -129,6 +129,7 @@ void Relay::startServers() {
   std::lock_guard lock(mu_);
   rtsp_ = std::make_unique<vss::rtsp::RtspServer>(section("rtsp", "rtsp"), hub_);
   rtsps_ = std::make_unique<vss::rtsp::RtspServer>(section("rtsp", "rtsps"), hub_, tls_);
+  for (auto* server : {rtsp_.get(), rtsps_.get()}) server->onSpeak([this](const AuthRequest& r) { return listener(r); });
   rtmp_ = std::make_unique<vss::rtmp::RtmpServer>(section("rtmp", "rtmp"), hub_);
   rtmps_ = std::make_unique<vss::rtmp::RtmpServer>(section("rtmp", "rtmps"), hub_, tls_);
   srt_ = std::make_unique<vss::srt::SrtServer>(section("srt", "srt"), hub_,
@@ -362,8 +363,8 @@ bool Relay::putServer(const json& config) {
   identity_.tick(util::nowMs(), s.signingHours, s.certificateDays, hostNames());
   applyCertificate();
   auto a = old.ports, b = s.ports;
-  const bool web = a["http"] != b["http"] || a["https"] != b["https"] || old.httpBind != s.httpBind || old.bind != s.bind;
-  for (const char* k : {"http", "https"}) a.erase(k), b.erase(k);
+  const bool web = a["http"] != b["http"] || a["https"] != b["https"] || a["onvif"] != b["onvif"] || old.httpBind != s.httpBind || old.bind != s.bind;
+  for (const char* k : {"http", "https", "onvif"}) a.erase(k), b.erase(k);
   if (a != b || old.bind != s.bind || old.srtLatencyMs != s.srtLatencyMs) {
     stopServers();
     startServers();
@@ -392,7 +393,11 @@ json Relay::findCameras() const {
     from = vss::net::localAddresses();
     from.push_back("127.0.0.1");  // a program on this computer that acts as a camera
   }
-  return onvif::discover(from, 2000);
+  json list = onvif::discover(from, 2000), others = json::array();
+  const auto own = onvif::endpoint(settings_.server().id);
+  for (auto& c : list)
+    if (c["id"] != own) others.push_back(std::move(c));  // not this relay itself
+  return others;
 }
 
 json Relay::askCamera(const json& j) const {
@@ -458,12 +463,14 @@ bool Relay::importRoot(const std::string& cert, const std::string& key, std::str
 
 // ---------------------------------------------------------------- access
 
+static constexpr const char* kWrongToken = "invalid access token";
+
 static std::string cameraOf(const std::string& stream) {
   if (stream.rfind("live/", 0) != 0) return {};
   return stream.substr(5, stream.find('~') - 5);
 }
 
-std::string Relay::authorizePlay(const std::string& id, const std::string& protocol, const std::string& token) const {
+std::string Relay::authorizePlay(const std::string& id, const std::string& protocol, const std::string& token, const Proof& proof) const {
   const auto r = find(id);
   if (!r || !r->config.enabled) return "unknown camera";
   const auto& c = r->config;
@@ -472,7 +479,7 @@ std::string Relay::authorizePlay(const std::string& id, const std::string& proto
     std::erase_if(previews_, [](auto& p) { return p.second.second < util::steadyMs(); });
     if (const auto p = previews_.find(crypto::sha256(token)); p != previews_.end() && p->second.first == id) return "";
   }
-  if (c.requireToken && !settings_.authorize(token, id)) return "invalid access token";
+  if (c.requireToken && !settings_.authorize(proof ? proof : knows(token), id)) return kWrongToken;
   if (protocol == "pull") return "";
   const bool tls = protocol == "rtsps" || protocol == "rtmps";
   const auto it = c.outputs.find(tls ? protocol.substr(0, 4) : protocol);
@@ -498,16 +505,15 @@ AuthResult Relay::authorize(const AuthRequest& r) const {
   if (r.action == Action::Publish) {
     const auto rt = find(id);
     if (!rt || !rt->config.enabled || rt->config.inputType != "push") return AuthResult::deny("no camera with this name takes a push");
-    for (const char* k : {"key", "password", "token"})
-      if (crypto::constantTimeEquals(value(k), rt->config.publishKey)) {
-        AuthResult ok;
-        ok.stream = rt->stream + "~in";
-        return ok;
-      }
-    return AuthResult::deny("wrong publish key");
+    bool right = r.knows && r.knows(rt->config.publishKey);
+    for (const char* k : {"key", "password", "token"}) right |= crypto::constantTimeEquals(value(k), rt->config.publishKey);
+    if (!right) return AuthResult::deny("wrong publish key", true);
+    AuthResult ok;
+    ok.stream = rt->stream + "~in";
+    return ok;
   }
-  auto reason = authorizePlay(id, r.protocol, value(r.params.count("token") ? "token" : "password"));
-  if (!reason.empty()) return AuthResult::deny(reason);
+  auto reason = authorizePlay(id, r.protocol, value(r.params.count("token") ? "token" : "password"), r.params.count("token") ? Proof() : r.knows);
+  if (!reason.empty()) return AuthResult::deny(reason, reason == kWrongToken);
   AuthResult ok;
   ok.stream = "live/" + id + (r.protocol.rfind("rtsp", 0) == 0 ? "" : "~web");
   return ok;
@@ -547,7 +553,7 @@ std::vector<std::string> Relay::webrtcHosts(std::vector<std::string> hosts) cons
 
 webrtc::Server::Answer Relay::webrtcPlay(const std::string& id, const std::string& sdp, const std::string& token, bool admin, const std::string& remote, std::vector<std::string> hosts) {
   auto why = authorizePlay(id, "webrtc", token);
-  if (admin && why == "invalid access token") why.clear();
+  if (admin && why == kWrongToken) why.clear();
   if (!why.empty()) return {why == "unknown camera" ? 404 : 403, why, ""};
   const auto server = webrtcServer();
   if (!server) return {503, "WebRTC is switched off", ""};
@@ -617,6 +623,52 @@ webrtc::Server::Answer Relay::webrtcSpeak(const std::string& id, const std::stri
                           [v, session] { v->end(session); });
   if (a.status != 201) v->end(session);
   return a;
+}
+
+// Video management systems open the way to the loudspeaker with every connection. The conversation
+// only begins with the first sound, so that others can speak as well.
+vss::rtsp::RtspServer::Listener Relay::listener(const AuthRequest& r) {
+  const auto id = cameraOf(r.stream);
+  const auto way = r.params.find(r.params.count("token") ? "token" : "password");
+  const auto token = settings_.authorize(r.knows && !r.params.count("token") ? Proof(r.knows) : knows(way == r.params.end() ? "" : way->second), id);
+  const auto c = control(id);
+  if (!token || !token->control || !c || !c->status().value("talk", false)) return {};
+  struct Speaker {
+    Relay& relay;
+    const std::string camera, who;
+    std::shared_ptr<Voice> voice = nullptr;
+    std::string session = "";
+    int64_t notBefore = 0;
+    ~Speaker() {
+      if (voice) voice->end(session);
+    }
+    void sound(int codec, const uint8_t* data, size_t size) {
+      if (voice && voice->sound(session, codec, 8000, 1, data, size)) return;
+      voice.reset();
+      if (util::steadyMs() < notBefore) return;
+      try {
+        session = relay.speak(camera, who);
+        voice = relay.voice(camera);
+        if (voice) voice->sound(session, codec, 8000, 1, data, size);
+      } catch (const std::invalid_argument& e) {
+        LOGI("relay", "[{}] {} cannot speak: {}", camera, who, e.what());
+        notBefore = util::steadyMs() + 3000;
+      }
+    }
+  };
+  const std::shared_ptr<Speaker> s(new Speaker{*this, id, token->name});
+  return [s](int codec, const uint8_t* data, size_t size) { s->sound(codec, data, size); };
+}
+
+std::shared_ptr<vss::hub::Stream> Relay::output(const std::string& id) const {
+  const auto r = find(id);
+  return r ? r->out : nullptr;
+}
+
+std::shared_ptr<vss::net::TcpSocket> Relay::rtspTunnel(const std::string& remote, const std::string& cipher) const {
+  std::lock_guard lock(mu_);
+  const auto& server = cipher.empty() ? rtsp_ : rtsps_;
+  return server ? server->tunnel(remote, cipher) : nullptr;
 }
 
 std::shared_ptr<Packager> Relay::packager(const std::string& id) const {
@@ -779,7 +831,7 @@ json Relay::status() const {
     std::lock_guard lock(mu_);
     errors = serverErrors_;
   }
-  return {{"name", s.name}, {"version", kVersion}, {"now", util::nowMs()}, {"started", startedMs_}, {"public_host", s.publicHost},
+  return {{"name", s.name}, {"version", kVersion}, {"now", util::nowMs()}, {"started", startedMs_}, {"public_host", s.publicHost}, {"discovery", s.discovery},
           {"ports", s.ports}, {"errors", errors}, {"identity", identity_.toJson()}, {"signing_hours", s.signingHours}, {"cameras", cams}};
 }
 

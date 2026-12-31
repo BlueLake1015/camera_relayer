@@ -6,13 +6,14 @@ namespace relay::onvif {
 
 void bad(const std::string& text) { throw std::invalid_argument(text); }
 
-std::string uuid() {
-  std::string r = crypto::randomBytes(16);
+static std::string uuidOf(std::string r) {
   r[6] = static_cast<char>((r[6] & 0x0F) | 0x40);
   r[8] = static_cast<char>((r[8] & 0x3F) | 0x80);
   const std::string h = crypto::hex(r);
   return h.substr(0, 8) + "-" + h.substr(8, 4) + "-" + h.substr(12, 4) + "-" + h.substr(16, 4) + "-" + h.substr(20);
 }
+std::string uuid() { return uuidOf(crypto::randomBytes(16)); }
+std::string endpoint(const std::string& id) { return "urn:uuid:" + uuidOf(crypto::unhex(id)); }
 
 std::string deviceUrl(const std::string& text) {
   std::string device = util::trim(text);

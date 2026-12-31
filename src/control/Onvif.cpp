@@ -64,12 +64,13 @@ json discover(const std::vector<std::string>& from, int timeoutMs) {
       for (const Node* m : doc->findAll("ProbeMatch")) {
         // A camera with several addresses: the one it has answered from is reachable.
         std::string url;
+        bool reached = false;
         for (const auto& x : util::split(m->path({"XAddrs"}), ' '))
-          if (const auto u = util::Url::parse(x); u && u->scheme.rfind("http", 0) == 0 && (url.empty() || u->host == ip)) url = x;
+          if (const auto u = util::Url::parse(x); u && u->scheme.rfind("http", 0) == 0 && !reached && (url.empty() || u->host == ip)) url = x, reached = u->host == ip;
         if (url.empty()) url = "http://" + ip + "/onvif/device_service";
         std::string id = m->path({"EndpointReference", "Address"});
         const auto scopes = util::split(m->path({"Scopes"}), ' ');
-        found.emplace(id.empty() ? ip : id, json{{"address", ip}, {"url", url}, {"name", scope(scopes, "name")}, {"hardware", scope(scopes, "hardware")}, {"location", scope(scopes, "location")}});
+        found.emplace(id.empty() ? ip : id, json{{"id", id}, {"address", ip}, {"url", url}, {"name", scope(scopes, "name")}, {"hardware", scope(scopes, "hardware")}, {"location", scope(scopes, "location")}});
       }
     }
     if (!any) std::this_thread::sleep_for(std::chrono::milliseconds(20));

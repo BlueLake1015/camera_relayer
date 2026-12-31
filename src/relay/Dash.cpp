@@ -119,10 +119,10 @@ std::optional<int64_t> isoDate(const std::string& s) {
   if (std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%n", &y, &mo, &d, &h, &mi, &n) != 5 || !n) return std::nullopt;
   char* end = nullptr;
   const double sec = std::strtod(s.c_str() + n, &end);
-  if (end == s.c_str() + n || mo < 1 || mo > 12) return std::nullopt;
+  if (end == s.c_str() + n || !(sec >= 0 && sec < 100) || y < 1970 || y > 9999 || mo < 1 || mo > 12 || d < 0 || d > 31 || h < 0 || h > 24 || mi < 0 || mi > 60) return std::nullopt;
   int64_t ms = (days(y, static_cast<unsigned>(mo), static_cast<unsigned>(d)) * 86400 + h * 3600 + mi * 60) * 1000 + std::llround(sec * 1000);
   int zh = 0, zm = 0;
-  if ((*end == '+' || *end == '-') && std::sscanf(end + 1, "%d:%d", &zh, &zm) >= 1) ms -= (*end == '+' ? 1 : -1) * (zh * 60 + zm) * int64_t{60000};
+  if ((*end == '+' || *end == '-') && std::sscanf(end + 1, "%2d:%2d", &zh, &zm) >= 1) ms -= (*end == '+' ? 1 : -1) * (zh * 60 + zm) * int64_t{60000};
   return ms;
 }
 

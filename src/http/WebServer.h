@@ -1,16 +1,19 @@
 #pragma once
 // Web page, administration API, HLS and DASH delivery and the key service for receivers.
 //
-// There are two listeners. The plain one is for the local computer; from other computers it only
-// serves cameras that are not encrypted. Sign-in, keys and everything else need HTTPS there.
+// There are three listeners. The plain one is for the local computer; from other computers it only
+// serves cameras that are not encrypted. Sign-in, keys and everything else need HTTPS there. The
+// third one only has ONVIF for video management systems, many of which do not know HTTPS.
 #include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
 
+#include "onvif/Server.h"
 #include "relay/Relay.h"
 
 namespace httplib {
+class ContentReader;
 class Server;
 class SSLServer;
 struct Request;
@@ -37,6 +40,7 @@ class WebServer {
   // Name of whoever may control the camera, otherwise answers with an error and returns "".
   std::string controller(const Req& req, Res& res) const;
   void controlRoutes(httplib::Server& s);
+  void onvifRoutes(httplib::Server& s, bool tls);
   bool admin(const Req& req, Res& res) const;
   bool signedIn(const Req& req) const;
   void login(const Req& req, Res& res, bool tls);
@@ -44,7 +48,8 @@ class WebServer {
   Relay& relay_;
   const fs::path web_;
   const std::function<void(bool)> control_;
-  std::unique_ptr<httplib::Server> plain_;
+  onvif::Server onvif_;
+  std::unique_ptr<httplib::Server> plain_, vms_;
   std::unique_ptr<httplib::SSLServer> secure_;
   std::vector<std::thread> threads_;
   std::atomic<int> waiting_{0};
@@ -53,6 +58,7 @@ class WebServer {
   mutable std::mutex mu_;
   mutable std::map<std::string, int64_t> sessions_;  // cookie -> last use
   std::map<std::string, std::pair<int, int64_t>> failures_;  // address -> attempts, last one
+  std::map<std::string, std::shared_ptr<vss::net::TcpSocket>> tunnels_;  // address and cookie -> RTSP server
 };
 
 }  // namespace relay

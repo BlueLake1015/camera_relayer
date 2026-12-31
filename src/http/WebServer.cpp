@@ -3,13 +3,72 @@
 #include <httplib.h>
 #include <openssl/pem.h>
 
+#include <condition_variable>
+#include <deque>
 #include <stdexcept>
+#include <system_error>
 
 namespace relay {
 namespace {
 
 constexpr int64_t kSessionMs = 12 * 3600 * 1000;
-constexpr int kThreads = 64, kMaxWaiting = 32;  // requests that wait for a segment must not block the others
+constexpr int kMaxWaiting = 32;       // requests that wait for a segment must not block the others
+constexpr size_t kMaxTunnels = 400;   // each needs two threads
+constexpr size_t kMaxThreads = 1000;  // for each listener
+
+// Threads for connections. Most of them wait for something, so there are as many as are needed, and
+// they end when they have had nothing to do for a while.
+class Threads : public httplib::TaskQueue {
+ public:
+  bool enqueue(std::function<void()> fn) override {
+    std::lock_guard lock(mu_);
+    if (jobs_.size() > 1000) return false;
+    jobs_.push_back(std::move(fn));
+    if (idle_ < jobs_.size() && running_ < kMaxThreads) {
+      try {
+        std::thread([this] { work(); }).detach();
+        ++running_;
+      } catch (const std::system_error& e) {  // no more threads: the others will come to it
+        LOGE("http", "no thread for a connection: {}", e.what());
+        if (!running_) return jobs_.pop_back(), false;
+      }
+    }
+    news_.notify_one();
+    return true;
+  }
+  void shutdown() override {
+    std::unique_lock lock(mu_);
+    over_ = true;
+    news_.notify_all();
+    empty_.wait(lock, [&] { return !running_; });
+  }
+
+ private:
+  void work() {
+    util::setThreadName("http");
+    std::unique_lock lock(mu_);
+    while (true) {
+      ++idle_;
+      const bool woken = news_.wait_for(lock, std::chrono::seconds(20), [&] { return over_ || !jobs_.empty(); });
+      --idle_;
+      if (!woken || jobs_.empty()) break;
+      auto job = std::move(jobs_.front());
+      jobs_.pop_front();
+      lock.unlock();
+      job();
+      job = nullptr;
+      lock.lock();
+    }
+    --running_;
+    empty_.notify_all();  // with the lock held: shutdown() may destroy this right afterwards
+  }
+
+  std::mutex mu_;
+  std::condition_variable news_, empty_;
+  std::deque<std::function<void()>> jobs_;
+  size_t idle_ = 0, running_ = 0;
+  bool over_ = false;
+};
 
 bool loopback(const std::string& ip) { return ip == "127.0.0.1" || ip == "::1" || ip == "::ffff:127.0.0.1"; }
 
@@ -68,13 +127,13 @@ void addChain(SSL_CTX* ctx, const std::string& pem) {
 }  // namespace
 
 WebServer::WebServer(Relay& relay, fs::path webRoot, std::function<void(bool)> control)
-    : relay_(relay), web_(std::move(webRoot)), control_(std::move(control)) {}
+    : relay_(relay), web_(std::move(webRoot)), control_(std::move(control)), onvif_(relay) {}
 WebServer::~WebServer() { stop(); }
 
 bool WebServer::start(std::string* err) {
   const auto s = relay_.settings().server();
   const auto listen = [&](httplib::Server& server, const std::string& bind, int port) {
-    server.new_task_queue = [] { return new httplib::ThreadPool(kThreads); };
+    server.new_task_queue = [] { return new Threads; };
     server.set_payload_max_length(1024 * 1024);
     server.set_keep_alive_max_count(1000);
     server.set_keep_alive_timeout(15);
@@ -119,14 +178,28 @@ bool WebServer::start(std::string* err) {
       plain_.reset();
     }
   }
+  if (s.ports.at("onvif")) {
+    vms_ = std::make_unique<httplib::Server>();
+    onvifRoutes(*vms_, false);
+    if (!listen(*vms_, s.bind, s.ports.at("onvif"))) {
+      relay_.event("error", "", "ONVIF for video management systems: " + *err);
+      vms_.reset();
+    }
+  }
+  onvif_.start();
   return true;
 }
 
 void WebServer::stop() {
   stop_ = true;
   relay_.onServerCert(nullptr);
-  if (plain_) plain_->stop();
-  if (secure_) secure_->stop();
+  onvif_.stop();  // ends requests that wait for events
+  {
+    std::lock_guard lock(mu_);
+    for (auto& [key, socket] : tunnels_) socket->shutdown();
+  }
+  for (httplib::Server* s : {plain_.get(), static_cast<httplib::Server*>(secure_.get()), vms_.get()})
+    if (s) s->stop();
   for (auto& t : threads_) t.join();
   threads_.clear();
 }
@@ -323,6 +396,84 @@ void WebServer::controlRoutes(httplib::Server& s) {
   s.Delete(R"(/speak/([\w-]+)/([\w-]+))", [this](const Req& q, Res& r) { r.status = relay_.webrtcEnd(q.matches[2]) ? 200 : 404; });
 }
 
+// ---------------------------------------------------------------- ONVIF
+
+void WebServer::onvifRoutes(httplib::Server& s, bool tls) {
+  // While RTSP comes in through HTTP, a client is silent between its requests.
+  s.set_read_timeout(75);
+  const auto request = [tls](const Req& q) {
+    onvif::Request r{q.method, q.path, q.body, q.get_header_value("Authorization"), q.get_param_value("token"), q.get_header_value("Host"), q.local_addr, q.remote_addr, tls};
+    if (r.host.empty() || r.host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]") != r.host.npos) r.host = q.local_addr + ":" + std::to_string(q.local_port);
+    return r;
+  };
+  const auto answer = [](Res& r, onvif::Answer a) {
+    r.status = a.status;
+    r.set_header("Cache-Control", "no-store");
+    if (!a.challenge.empty()) r.set_header("WWW-Authenticate", a.challenge);
+    r.set_content(std::move(a.body), a.type);
+  };
+  s.Post(R"(/onvif/.+)", [this, request, answer](const Req& q, Res& r) { answer(r, onvif_.call(request(q))); });
+  s.Get(R"(/onvif/snapshot/([\w-]+)\.jpg)", [this, request, answer](const Req& q, Res& r) { answer(r, onvif_.picture(request(q), q.matches[1])); });
+
+  // RTSP through HTTP (as QuickTime does it): a GET whose answer is what the server sends, and a POST
+  // with what the client sends, in Base64. The same x-sessioncookie makes them belong together.
+  static constexpr const char* kStream = R"(/live/[\w-]+)";
+  const auto key = [](const Req& q) { return q.remote_addr + " " + q.get_header_value("x-sessioncookie"); };
+  s.Get(kStream, [this, key, tls](const Req& q, Res& r) {
+    if (!q.has_header("x-sessioncookie") || q.get_header_value("x-sessioncookie").size() > 200) return fail(r, 400, "this address is for RTSP over HTTP");
+    {
+      std::lock_guard lock(mu_);
+      if (tunnels_.size() >= kMaxTunnels) return fail(r, 503, "too many connections");
+    }
+    const auto socket = relay_.rtspTunnel(q.remote_addr, tls ? "HTTPS" : "");
+    if (!socket) return fail(r, 503, "RTSP is switched off");
+    socket->setRecvTimeout(1000);
+    {
+      std::lock_guard lock(mu_);
+      if (stop_ || !tunnels_.try_emplace(key(q), socket).second) return fail(r, 409, "this connection exists already");
+    }
+    // FFmpeg asks for "bytes=0-", which the library would refuse for an answer without an end.
+    const_cast<Req&>(q).ranges.clear();
+    r.set_header("Cache-Control", "no-store");
+    r.set_header("Connection", "close");
+    r.set_content_provider(
+        "application/x-rtsp-tunnelled",
+        [socket, buf = std::make_shared<std::vector<char>>(65536)](size_t, httplib::DataSink& sink) {
+          const int n = socket->recvSome(buf->data(), buf->size());
+          if (n == -2) return true;  // nothing for a second
+          return n > 0 && sink.write(buf->data(), static_cast<size_t>(n));
+        },
+        [this, socket, k = key(q)](bool) {
+          socket->shutdown();
+          std::lock_guard lock(mu_);
+          tunnels_.erase(k);
+        });
+  });
+  s.Post(kStream, [this, key](const Req& q, Res& r, const httplib::ContentReader& content) {
+    std::shared_ptr<vss::net::TcpSocket> socket;
+    for (int i = 0; i < 40 && !socket && !stop_; ++i) {  // it may be faster than the GET
+      if (i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      std::lock_guard lock(mu_);
+      if (const auto it = tunnels_.find(key(q)); it != tunnels_.end()) socket = it->second;
+    }
+    if (!socket) return fail(r, 404, "there is no connection with this cookie");
+    std::string group;
+    content([&](const char* data, size_t n) {
+      std::string plain;
+      for (size_t i = 0; i < n; ++i) {
+        if (std::isspace(static_cast<unsigned char>(data[i]))) continue;
+        group += data[i];
+        if (group.size() < 4) continue;  // every request may be padded for itself
+        if (const auto d = crypto::base64Decode(group)) plain += *d;
+        group.clear();
+      }
+      return plain.empty() || socket->sendAll(plain.data(), plain.size());
+    });
+    r.set_header("Connection", "close");
+    r.status = 200;
+  });
+}
+
 // ---------------------------------------------------------------- routes
 
 void WebServer::routes(httplib::Server& s, bool tls) {
@@ -389,6 +540,7 @@ void WebServer::routes(httplib::Server& s, bool tls) {
     });
   }
   controlRoutes(s);
+  onvifRoutes(s, tls);
   s.Get(R"(/api/pull/([\w-]+))", [this](const Req& q, Res& r) {
     const std::string id = q.matches[1];
     if (!signedIn(q) && !relay_.settings().authorize(bearer(q), id)) return fail(r, 403, "invalid access token");

@@ -1,6 +1,6 @@
 """Simulated cameras and networks for e2e.py: everything that the relay has to connect to, except for
 what the relay itself can play. Standard library only. The pictures come from FFmpeg."""
-import base64, hashlib, heapq, http.server, math, random, re, select, socket, socketserver, struct, threading, time, urllib.error, urllib.request
+import base64, hashlib, heapq, http.client, http.server, math, random, re, select, socket, socketserver, struct, threading, time, urllib.error, urllib.request
 
 REALM, NONCE, USER, PASSWORD = "camera", "abcdef0123456789", "admin", "se:cret"
 
@@ -431,6 +431,126 @@ class OnvifCamera:
             self.messages.append(f"""<wsnt:NotificationMessage xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2"><wsnt:Topic Dialect="d" xmlns:tns1="http://www.onvif.org/ver10/topics">tns1:{topic}</wsnt:Topic>
                 <wsnt:Message><tt:Message UtcTime="2026-12-30T00:00:00Z" PropertyOperation="{operation}"><tt:Source>{items(source or {"VideoSourceConfigurationToken": "1"})}</tt:Source><tt:Data>{items(data)}</tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>""")
             self.news.notify_all()
+
+
+class OnvifClient:
+    """What a video management system does. Knows both kinds of login."""
+    SPACES = {"device": "ver10/device", "media": "ver10/media", "media2": "ver20/media", "ptz": "ver20/ptz", "events": "ver10/events"}
+    WSS = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-"
+
+    def __init__(self, port, password, camera="", source="127.0.0.1", minutes=0):
+        self.port, self.password, self.source, self.minutes = port, password, source, minutes
+        self.base = "/onvif/" + (f"camera/{camera}/" if camera else "")
+
+    def security(self):
+        import datetime, os
+        nonce, made = os.urandom(16), (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=self.minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        digest = base64.b64encode(hashlib.sha1(nonce + made.encode() + self.password.encode()).digest()).decode()
+        return f"""<w:Security xmlns:w="{self.WSS}wssecurity-secext-1.0.xsd"><w:UsernameToken><w:Username>vms</w:Username><w:Password Type="{self.WSS}username-token-profile-1.0#PasswordDigest">{digest}</w:Password>
+            <w:Nonce>{base64.b64encode(nonce).decode()}</w:Nonce><u:Created xmlns:u="{self.WSS}wssecurity-utility-1.0.xsd">{made}</u:Created></w:UsernameToken></w:Security>"""
+
+    def message(self, service, action, content="", login=True, header=""):
+        space = "http://docs.oasis-open.org/wsn/b-2" if action in ("Renew", "Unsubscribe") else f"http://www.onvif.org/{self.SPACES[service]}/wsdl"
+        return f"""<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:tns1="http://www.onvif.org/ver10/topics"><s:Header>{self.security() if login else ""}{header}</s:Header>
+            <s:Body><{action} xmlns="{space}">{content}</{action}></s:Body></s:Envelope>""".encode()
+
+    def send(self, method, path, body=None, headers=None):
+        """status, headers, answer"""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20, source_address=(self.source, 0))
+        try:
+            c.request(method, path, body, {"Content-Type": "application/soap+xml", **(headers or {})})
+            r = c.getresponse()
+            return r.status, r.headers, r.read()
+        finally:
+            c.close()
+
+    def digest(self, method, path, body=None, password=None):
+        """With the login of HTTP: asks, and answers the question of the server."""
+        status, headers, _ = self.send(method, path, body)
+        challenge = headers.get("WWW-Authenticate") or ""
+        if status != 401 or not challenge.startswith("Digest"):
+            return status, headers, f"no challenge: {challenge}".encode()
+        realm, nonce = (re.search(f'{k}="([^"]*)"', challenge)[1] for k in ("realm", "nonce"))
+        h = lambda s: hashlib.md5(s.encode()).hexdigest()
+        r = h(f"{h(f'me:{realm}:{password or self.password}')}:{nonce}:00000001:abc:auth:{h(f'{method}:{path}')}")
+        return self.send(method, path, body, {"Authorization": f'Digest username="me", realm="{realm}", nonce="{nonce}", uri="{path}", response="{r}", qop=auth, nc=00000001, cnonce="abc"'})
+
+    def call(self, service, action, content="", path=None, login=True, header=""):
+        """status, answer as text"""
+        status, _, data = self.send("POST", path or f"{self.base}{service}_service", self.message(service, action, content, login, header))
+        return status, data.decode()
+
+    def subscribe(self, filter=""):
+        status, answer = self.call("events", "CreatePullPointSubscription", f"<Filter>{filter}</Filter>" if filter else "")
+        return re.search(r"Address>http://[^/]+([^<]+)<", answer)[1] if status == 200 else answer
+
+    def pull(self, subscription, seconds=5):
+        """[(topic, operation, {items})]"""
+        status, answer = self.call("events", "PullMessages", f"<Timeout>PT{seconds}S</Timeout><MessageLimit>100</MessageLimit>", subscription)
+        return [(re.search(r"tns1:([^<]*)<", m)[1], (re.search(r'PropertyOperation="(\w+)"', m) or ["", ""])[1], dict(re.findall(r'SimpleItem Name="([^"]*)" Value="([^"]*)"', m)))
+                for m in re.findall(r"<wsnt:NotificationMessage>.*?</wsnt:NotificationMessage>", answer, re.S)] if status == 200 else answer
+
+
+def speak_over_udp(port, path, password, seconds):
+    """Speaks through a camera over RTSP with the sound in UDP packets, as ONVIF describes it: RTSP
+    with a digest login, then G.711 to the port that the relay names. Returns the answers."""
+    require, answers = "Require: www.onvif.org/ver20/backchannel", []
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.bind(("127.0.0.1", 0))
+        url, nonce, session = f"rtsp://127.0.0.1:{port}{path}", "", []
+
+        def ask(method, at, *headers):
+            lines = [f"{method} {at} RTSP/1.0", f"CSeq: {len(answers) + 1}", *headers, *session]
+            if nonce:
+                h = lambda t: hashlib.md5(t.encode()).hexdigest()
+                r = h(f"{h(f'x:camera-relayer:{password}')}:{nonce}:{h(f'{method}:{at}')}")
+                lines.append(f'Authorization: Digest username="x", realm="camera-relayer", nonce="{nonce}", uri="{at}", response="{r}"')
+            s.sendall("\r\n".join([*lines, "", ""]).encode())
+            text = b""
+            while b"\r\n\r\n" not in text:
+                text += s.recv(65536)
+            head, body = text.split(b"\r\n\r\n", 1)
+            length = re.search(rb"Content-Length: (\d+)", head)
+            while length and len(body) < int(length[1]):
+                body += s.recv(65536)
+            answers.append(int(head.split()[1]))
+            return head.decode() + "\r\n\r\n" + body.decode()
+        nonce = re.search('nonce="([^"]+)"', ask("DESCRIBE", url, require))[1]
+        sdp = ask("DESCRIBE", url, require)
+        if answers[-1] != 200:
+            return answers
+        control = re.search(r"m=audio 0 RTP/AVP 0 8\r\na=control:(\S+).*a=sendonly", sdp, re.S)[1]
+        setup = ask("SETUP", f"{url}/{control}", require, f"Transport: RTP/AVP;unicast;client_port={udp.getsockname()[1]}-{udp.getsockname()[1] + 1}")
+        session.append("Session: " + re.search(r"Session: ([^;\r]+)", setup)[1])
+        to = int(re.search(r"server_port=(\d+)", setup)[1])
+        ask("PLAY", url, require)
+        start = time.monotonic()
+        for i in range(int(seconds * 50)):
+            udp.sendto(struct.pack(">BBHII", 0x80, 8, i & 0xFFFF, i * 160, 7) + alaw_tone(0.02, at=i * 160), ("127.0.0.1", to))
+            time.sleep(max(0, start + (i + 1) * 0.02 - time.monotonic()))
+        ask("TEARDOWN", url, require)
+    return answers
+
+
+def search(types="dn:NetworkVideoTransmitter", scopes="", seconds=1.2):
+    """WS-Discovery on this computer: {address of a device: scopes}"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("127.0.0.1"))
+    s.sendto(f"""<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+        <e:Header><w:MessageID>uuid:question</w:MessageID><w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header>
+        <e:Body><d:Probe><d:Types>{types}</d:Types><d:Scopes>{scopes}</d:Scopes></d:Probe></e:Body></e:Envelope>""".encode(), ("239.255.255.250", 3702))
+    found, end = {}, time.time() + seconds
+    while (left := end - time.time()) > 0:
+        s.settimeout(left)
+        try:
+            answer = s.recv(65536).decode()
+        except OSError:
+            break
+        text = lambda name: (re.search(rf"<(?:\w+:)?{name}(?:\s[^>]*)?>([^<]*)<", answer) or ["", ""])[1]
+        found[text("XAddrs").split(" ")[0]] = text("Scopes")
+    s.close()
+    return found
 
 
 # ---------------------------------------------------------------- WebRTC

@@ -139,9 +139,41 @@ passes them on. Programs use, with the token as bearer token:
 | | |
 |---|---|
 | `GET /control/<camera>?after=<id>&wait=<seconds>` | State and events after the one with this number; waits up to 20 seconds for one. Also with a token that only allows watching |
-| `POST /control/<camera>` | `{"action":"move","x":0.5,"y":0,"zoom":0}` (-1 to 1, repeat it every second), `stop`, `home`, `goto` or `delete` with `preset`, `save` with `name` |
+| `POST /control/<camera>` | `{"action":"move","x":0.5,"y":0,"zoom":0}` (-1 to 1, repeat it every second, or say how long with `"seconds"`, up to 60), `stop`, `home`, `goto` or `delete` with `preset`, `save` with `name` |
 | `POST /control/<camera>/talk` | Begins speaking, answers with `session`. Then G.711 with 8 kHz as `audio/PCMA` or `audio/PCMU` to `.../talk/<session>`, `DELETE` ends it |
 | `POST /speak/<camera>` | The same with WebRTC, as in WHIP |
+
+## Video management systems
+
+For a video management system or a recorder, the relay is an ONVIF device. It can be found by a search in
+the network, or is entered by hand:
+
+| | |
+|---|---|
+| Address | `http://<relay>:8899/onvif/device_service`, or `https://<relay>:8443/onvif/device_service` |
+| User name | Any, for example `relay` |
+| Password | An access token |
+
+It has one video channel with one profile for each camera that the token allows. Some programs expect a
+device of its own for every camera. For them there is `/onvif/camera/<camera>/device_service`, shown on the
+page of the camera, or a token that only allows one camera.
+
+- **Video**: RTSP over TCP or UDP, or RTSPS if the camera is encrypted, which is the default. Systems that
+  do not know RTSPS often have "RTSP over HTTPS" as their encrypted way, which works as well. If a system
+  has neither, switch off encryption for the cameras that it needs. Systems that check certificates have
+  to trust the root certificate of the relay.
+- **H.265** is in the newer media service (Media2) only: the older one has no name for it.
+- **Pictures** as JPEG, moving, saved positions, home, and speaking through the camera. The last three
+  need a token with **May move the cameras and speak through them**.
+- **Events**: motion, tampering, inputs, crossed lines and more, under the usual topics, whatever the
+  camera calls them. The loss of a camera's signal is reported as well.
+
+The HTTP port 8899 only has ONVIF. The passwords are not sent over it, but names, events and movements can
+be read by others in the network. If all systems know HTTPS, set the port to 0. The search can be switched
+off in the settings, too. The relay only answers searches from the local network.
+
+This was tested with independent ONVIF programs and against the official schemas, but not with the test
+tool of ONVIF, so the relay does not claim conformance to a profile.
 
 ## Receivers
 
@@ -158,7 +190,9 @@ WebRTC players use WHEP, `https://relay:8443/whep/<camera>`, with the access tok
 or `?token=`. The header `Relay-Renew` in the answer says after how many seconds a new connection
 gets the next key.
 
-RTSP clients that only have fields for user and password: any user, and the token as password.
+RTSP clients that only have fields for user and password: any user, and the token as password. RTSP can
+also go through HTTP or HTTPS, at `/live/<camera>` on the ports 8899 and 8443
+(`ffplay -rtsp_transport https`).
 
 Programs that fetch keys themselves use `GET /api/pull/<camera>` with `Authorization: Bearer TOKEN`:
 state, ports, and the keys `current`, `next` and `previous` with their times. HLS keys are at the
@@ -181,9 +215,12 @@ addresses in the playlist, Clear Key licenses at `/dash/<camera>/license`.
 - WebRTC needs UDP port 8189 of the relay to be reachable, directly or by port forwarding with the
   outer address as **Public host name**. STUN and TURN servers are not used.
 - DASH from other servers must not be encrypted, and must be divided into segments.
-- ONVIF: events are fetched from the camera (pull point). Object positions and other analytics data in
-  the stream are not passed on, and the relay is not an ONVIF camera itself for video management
-  systems.
+- ONVIF: events are fetched, from the camera and from the relay (pull point); the relay does not send them
+  to an address. Object positions and other analytics data in the stream are not passed on. Video
+  management systems cannot change codec, resolution or frame rate of a camera, and can only move it with a
+  speed or to saved positions, not to coordinates.
+- RTSPS carries the media inside of the encrypted connection. SRTP with keys from MIKEY, as ONVIF describes
+  it for UDP, is not supported.
 - Browsers only allow the microphone on pages with a trusted certificate.
 - The relay listens on IPv4.
 
@@ -206,6 +243,7 @@ Forgotten password: stop the relay and run `camera-relayer --set-password` with 
 | 8443 | Interface, HLS, DASH, WHIP, WHEP, keys (HTTPS) | 1936 / 1935 | RTMPS / RTMP |
 | 8090 | The same without TLS, only for this computer | 9000/udp | SRT |
 | 8322 / 8554 | RTSPS / RTSP | 8189/udp | WebRTC |
+| 8899 | ONVIF for video management systems (HTTP) | 3702/udp | Search for ONVIF devices |
 | | | 20000-20999/udp | RTSP over UDP, only without encryption |
 
 ## Build
@@ -239,13 +277,14 @@ The tests need Python 3 and take about a minute:
 
 | Test | |
 |---|---|
-| `unit` | SRTP against RFC 3711, signatures across key changes and with manipulated video, TLS key updates, stored secrets, input validation, DASH manifests, STUN against RFC 5769, WebRTC connections |
+| `unit` | SRTP against RFC 3711, signatures across key changes and with manipulated video, TLS key updates, stored secrets, input validation, DASH manifests, STUN against RFC 5769, WebRTC connections, ONVIF logins and filters |
 | `e2e_chain` | One relay receives from another over all six protocols during changes of all keys |
 | `e2e_players` | FFmpeg records every protocol across a key change, and the signatures of the recordings are checked |
 | `e2e_inputs` | Unencrypted sources, refused access, revoked keys, restart |
 | `e2e_cameras` | 26 simulated cameras: RTSP over UDP, multicast and HTTP, digest logins, MJPEG, FLV and TS over HTTP, UDP, SRT, HLS, DASH of another server in four forms, ONVIF |
 | `e2e_webrtc` | WHIP from FFmpeg, WHIP and WHEP between relays, also with 3 % of the packets lost, signatures and sound afterwards, keys, refusals |
 | `e2e_control` | A simulated camera is moved, reports events and hears a tone, directly, over WebRTC and through two relays; rights |
+| `e2e_vms` | The relay as an ONVIF device: search, logins right, wrong and recorded, who sees what, video directly and through HTTP(S), pictures, moving, events, a lost camera, speaking, and another relay that takes the camera over ONVIF |
 | `e2e_ui` | The interface, used like by a person: first start, search, control, speaking, cameras, live picture, keys, tokens, settings, connection over HTTPS |
 
 ## Source map
@@ -258,6 +297,7 @@ The tests need Python 3 and take about a minute:
 | [src/relay/Upstream.cpp](src/relay/Upstream.cpp), [PushOutput.cpp](src/relay/PushOutput.cpp), [Rtp.cpp](src/relay/Rtp.cpp) | Input from another relay, output to other servers, SRTP |
 | [src/relay/Dash.cpp](src/relay/Dash.cpp) | DASH manifests of other servers |
 | [src/control/](src/control) | [Control.cpp](src/control/Control.cpp) moves a camera and receives its events, [Backchannel.cpp](src/control/Backchannel.cpp) brings sound to it, [Voice.cpp](src/control/Voice.cpp) somebody who speaks, [Remote.cpp](src/control/Remote.cpp) the same through another relay, [Onvif.cpp](src/control/Onvif.cpp) search for cameras |
+| [src/onvif/](src/onvif) | The relay as an ONVIF device: [Server.cpp](src/onvif/Server.cpp) takes the requests, [Services.cpp](src/onvif/Services.cpp) answers them, [Access.cpp](src/onvif/Access.cpp) checks logins, [Events.cpp](src/onvif/Events.cpp) subscriptions, [Topics.cpp](src/onvif/Topics.cpp) names of events, [Announcer.cpp](src/onvif/Announcer.cpp) search in the network |
 | [src/webrtc/](src/webrtc) | WebRTC: [Peer.cpp](src/webrtc/Peer.cpp) is one connection (ICE, DTLS, SRTP, lost packets), [Server.cpp](src/webrtc/Server.cpp) WHIP and WHEP for others, [Client.cpp](src/webrtc/Client.cpp) the same towards other servers |
 | [src/security/](src/security) | Key intervals, certificates, ONVIF signatures, SRTP, encryption of the files |
 | [src/http/WebServer.cpp](src/http/WebServer.cpp) | Interface for programs, HLS and DASH delivery, keys for receivers |

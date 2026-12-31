@@ -60,8 +60,8 @@ class Relay {
   std::vector<Event> events(uint64_t after) const;
 
   // ---- receivers
-  // Checks token and camera; "" or a reason.
-  std::string authorizePlay(const std::string& camera, const std::string& protocol, const std::string& token) const;
+  // Checks token and camera; "" or a reason. `proof`: instead of a token that was sent.
+  std::string authorizePlay(const std::string& camera, const std::string& protocol, const std::string& token, const Proof& proof = {}) const;
   // Lets an administrator see the picture without an access token, also when RTSP is switched off
   // for receivers. Valid for a connection within 30 seconds.
   std::string previewToken(const std::string& camera);
@@ -69,6 +69,11 @@ class Relay {
   std::string sdp(const std::string& camera, const std::string& pushId) const;
   std::shared_ptr<Packager> packager(const std::string& camera) const;
   std::shared_ptr<KeyRing> keys(const std::string& camera) const;
+  // What RTSP receivers get, null if the camera is unknown or switched off.
+  std::shared_ptr<vss::hub::Stream> output(const std::string& camera) const;
+  // An RTSP connection of a receiver that comes in through HTTP, or HTTPS with `cipher`. Null if
+  // that is switched off.
+  std::shared_ptr<vss::net::TcpSocket> rtspTunnel(const std::string& remote, const std::string& cipher) const;
   // Session descriptions of WebRTC. `token`: access token or publish key. `admin`: signed in, needs no
   // token. `hosts`: addresses that this relay was reached by, they are offered first.
   webrtc::Server::Answer webrtcPlay(const std::string& camera, const std::string& sdp, const std::string& token, bool admin, const std::string& remote, std::vector<std::string> hosts);
@@ -116,6 +121,7 @@ class Relay {
   vss::hub::AuthResult authorize(const vss::hub::AuthRequest& r) const;
   vss::srt::SrtKey srtKey(const std::string& stream, bool publish, const std::map<std::string, std::string>& params) const;
   std::shared_ptr<CameraControl> makeControl(const Camera& c) const;
+  vss::rtsp::RtspServer::Listener listener(const vss::hub::AuthRequest& r);  // for speaking over RTSP
   void saveKeys(const Runtime& r) const;
   void newKeys(Runtime& r, bool revoke, const char* why);
   void loop();

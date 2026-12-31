@@ -7,8 +7,12 @@
 
 #include <openssl/ssl.h>
 
+#include "control/Soap.h"
+#include "core/Digest.h"
 #include "media/Ffmpeg.h"
 #include "net/Socket.h"
+#include "onvif/Announcer.h"
+#include "onvif/Topics.h"
 #include "relay/Dash.h"
 #include "relay/Http.h"
 #include "relay/Packager.h"
@@ -269,6 +273,53 @@ static void dash() {
   m = parseDash(wrap("type=\"static\"", "<Period><AdaptationSet mimeType=\"video/mp4\"><SegmentTemplate media=\"$Number%999999999d$$\"><SegmentTimeline><S t=\"0\" d=\"1\" r=\"999999999999\"/></SegmentTimeline></SegmentTemplate>"
                                       "<Representation id=\"1\"/></AdaptationSet></Period>"), base, 0, &err);
   CHECK(m && m->tracks[0].segments.size() <= 20000);
+}
+
+// ---------------------------------------------------------------- ONVIF
+
+static void onvifTexts() {
+  using namespace relay::onvif;
+  // RFC 2617, 3.5
+  const std::string header = "Digest username=\"Mufasa\", realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", uri=\"/dir/index.html\", qop=auth, nc=00000001, cnonce=\"0a4f113b\", response=\"";
+  auto d = vss::Digest::parse(header + "6629fae49393a05397450978507c4ef1\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"");
+  CHECK(d && d->user == "Mufasa" && d->uri == "/dir/index.html" && d->matches("GET", "Circle Of Life") && !d->matches("GET", "Circle of Life") && !d->matches("POST", "Circle Of Life"));
+  d = vss::Digest::parse("digest username=\"a\\\"b, c\",realm=r,nonce=n, uri=\"*\",response=\"" + crypto::hex(crypto::md5(crypto::hex(crypto::md5("a\"b, c:r:p")) + ":n:" + crypto::hex(crypto::md5("OPTIONS:*")))) + "\"");
+  CHECK(d && d->user == "a\"b, c" && d->matches("OPTIONS", "p") && !d->matches("OPTIONS", ""));  // without qop
+  for (const char* bad : {"", "Digest", "Digest ", "Basic abc", "Digest nonce=\"a", "Digest nonce=a, response=1234", "Digest =,=,=\"", "Digest response=\"\\"}) CHECK(!vss::Digest::parse(bad));
+  CHECK(!vss::Digest::parse(header + "6629fae49393a05397450978507c4ef1\", algorithm=SHA-256"));
+
+  const std::string motion = "RuleEngine/CellMotionDetector/Motion";
+  for (const char* yes : {"tns1:RuleEngine/CellMotionDetector/Motion", "tns1:RuleEngine//.", "tns1:Device/A | tns1:RuleEngine/tns1:CellMotionDetector/*", "tns1:RuleEngine/*/Motion", "\n tns1:RuleEngine/CellMotionDetector//. ", "//Motion"}) CHECK(topicMatches(yes, motion));
+  for (const char* no : {"", "|", "tns1:RuleEngine", "tns1:RuleEngine/CellMotionDetector", "tns1:VideoSource//.", "tns1:RuleEngine/CellMotionDetector/Motion/X", "tns1:RuleEngine/*", "/tns1:Motion"}) CHECK(!topicMatches(no, motion));
+  CHECK(!topicMatches(std::string(3000, '/') + "x", motion));  // must not take for ever
+
+  const Items items = {{"Source", "gate"}, {"State", "true"}};
+  for (const char* yes : {"boolean(//tt:SimpleItem[@Name=\"Source\" and @Value=\"gate\"])", "boolean(//tt:SimpleItem[@Name='State' and @Value='true']) and boolean(//tt:SimpleItem[@Name='Source'])",
+                          "not(//tt:SimpleItem[@Value='yard']) and (//tt:SimpleItem[@Name='x'] or //tt:Data/tt:SimpleItem[@Name='State'])"}) CHECK(contentMatches(yes, items) == true);
+  CHECK(contentMatches("boolean(//tt:SimpleItem[@Name=\"Source\" and @Value=\"true\"])", items) == false);
+  for (const char* bad : {"", "true()", "//tt:SimpleItem", "//tt:SimpleItem[@Name=", "//tt:SimpleItem[@Name='a'", "//tt:SimpleItem[@Id='a']", "boolean(//tt:SimpleItem[@Name='a']) x", "count(//*) > 1"}) CHECK(!contentMatches(bad, items));
+  CHECK(!contentMatches(std::string(100000, '('), items));
+
+  std::set<std::string> paths;
+  for (const auto& t : topics()) CHECK(paths.insert(t.path).second);
+  const auto set = vss::xml::parse("<x xmlns:tns1='a'>" + topicSet() + "</x>");
+  CHECK(set && set->findAll("MessageDescription").size() == topics().size());
+  const auto n = notice(topics()[1], "gate", "", true, "Changed", 0);
+  const auto text = vss::xml::parse(n.xml());
+  CHECK(text && text->path({"Topic"}) == "tns1:" + motion && text->findAll("SimpleItem").size() == 4 && text->findAll("SimpleItem").back()->attr("Value") == "true");
+  CHECK(escaped(std::string("a<\x01&\xff\n")) == "a&lt;&amp;\xef\xbf\xbd\n");
+
+  const auto own = Announcer::scopes("Gate 1 & 2");
+  CHECK(Announcer::matches("", "", own) && Announcer::matches("dn:NetworkVideoTransmitter", "onvif://www.onvif.org/name/Gate%201%20%26%202 onvif://www.onvif.org/type", own) && Announcer::matches("tds:Device\n", "onvif://www.onvif.org/", own));
+  CHECK(!Announcer::matches("dn:NetworkVideoDisplay", "", own) && !Announcer::matches("", "onvif://www.onvif.org/na", own) && !Announcer::matches("", "onvif://www.onvif.org/type onvif://www.onvif.org/name/x", own));
+  CHECK(endpoint("00112233445566778899aabbccddeeff") == "urn:uuid:00112233-4455-4677-8899-aabbccddeeff");
+  CHECK(!isoDate("99999999-01-01T00:00:00Z") && !isoDate("2026-01-01T00:00:1e99Z") && !isoDate("2026-01-99T00:00:00Z"));
+
+  // Two sockets in one process, for RTSP through HTTP
+  auto [inner, outer] = vss::net::TcpSocket::pair("192.0.2.7", "HTTPS");
+  CHECK(inner && outer && inner->peerIp() == "192.0.2.7" && inner->tlsInfo() == "HTTPS" && outer->sendAll("hello", 5));
+  char buf[8] = {};
+  CHECK(inner && inner->recvExact(buf, 5) && std::string(buf) == "hello");
 }
 
 // ---------------------------------------------------------------- WebRTC
@@ -562,6 +613,7 @@ int main(int argc, char** argv) {
   settings(dir);
   urls();
   dash();
+  onvifTexts();
   webrtcMessages();
   webrtcPeers(true, false);
   webrtcPeers(false, false);

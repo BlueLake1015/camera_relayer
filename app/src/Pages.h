@@ -137,6 +137,8 @@ class SecurityPage : public Page {
   QJsonArray tokens_;
   QTableWidget *table_, *history_;
   QPushButton *remove_, *copy_;
+  QWidget* vms_;
+  QLineEdit* vmsAddress_;
   QLabel *signingSince_, *signingNext_, *signingSerial_, *rootSerial_, *rootHash_, *rootUntil_, *serverNames_, *serverSince_, *serverUntil_;
 };
 
@@ -158,6 +160,7 @@ class SettingsPage : public Page {
   QLineEdit *name_, *host_, *bind_, *httpBind_;
   QVector<QPair<QString, QSpinBox*>> ports_;
   QSpinBox *latency_, *signing_, *certificate_;
+  QCheckBox* discovery_;
   QComboBox* log_;
   QListWidget* trusted_;
   QList<QSslCertificate> roots_;

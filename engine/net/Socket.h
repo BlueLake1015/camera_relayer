@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 struct ssl_st;
@@ -48,6 +49,7 @@ bool publicAddress(const void* address, int size);
 std::string addressText(const void* address, int size);  // numeric, without the port
 std::vector<std::string> resolve(const std::string& host);  // numeric addresses, empty when unknown
 std::vector<std::string> localAddresses();                  // IPv4 addresses of this computer, without loopback
+std::string localAddressFor(const std::string& remote);     // the one that `remote` (IPv4) sees, "" if there is no way to it
 
 class TcpSocket {
  public:
@@ -72,6 +74,9 @@ class TcpSocket {
   // The same as a client. `caFile`: PEM file with trusted roots, "" does not check the certificate.
   bool connectTls(const std::string& host, const std::string& caFile, int timeoutMs, std::string* err);
   bool secure() const { return secure_; }
+  // Two connected sockets in this process. The first one says that it is connected to `peer`, over a
+  // connection protected with `cipher`: for connections that come in through something else.
+  static std::pair<std::shared_ptr<TcpSocket>, std::shared_ptr<TcpSocket>> pair(const std::string& peer, const std::string& cipher);
   // TLS 1.3: replaces the traffic keys of both directions without interrupting the connection.
   // False for other connections (their keys last until they reconnect).
   bool updateKeys();
@@ -87,7 +92,7 @@ class TcpSocket {
 
  private:
   std::atomic<sock_t> fd_{kInvalidSocket};
-  std::string peerIp_;
+  std::string peerIp_, outerCipher_;
   int peerPort_ = 0;
   bool handshake(ssl_ctx_st* ctx, bool server, const std::string& host, int timeoutMs, std::string* err);
   bool sendTls(const char* p, size_t len);
@@ -120,13 +125,15 @@ class TcpListener {
 class UdpSocket {
  public:
   ~UdpSocket() { close(); }
-  bool bind(const std::string& addr, int port);  // port 0 => ephemeral
+  // Port 0: any. `shared`: other programs may use the port as well, for multicast.
+  bool bind(const std::string& addr, int port, bool shared = false);
   int localPort() const { return port_; }
   bool sendTo(const std::string& ip, int port, const void* data, size_t len);
   // bytes, 0 timeout, -1 error
   int recvFrom(void* buf, size_t len, std::string* ip, int* port, int timeoutMs);
   bool setBroadcast(bool on);  // allow sending to broadcast addresses
   bool setMulticastInterface(const std::string& ip);  // local address from which multicast is sent
+  bool joinMulticast(const std::string& group, const std::string& ip);  // receives it in the network of this local address
   void close();
   bool valid() const { return fd_ != kInvalidSocket; }
 
@@ -145,6 +152,8 @@ class TcpServer {
   bool start(const std::string& bindAddr, int port, Handler handler, std::string name, size_t maxConnections = 1000,
              std::shared_ptr<TlsContext> tls = nullptr);
   void stop();
+  // Serves a connection that was made in another way. False if there are too many.
+  bool adopt(std::shared_ptr<TcpSocket> sock);
   int updateKeys();  // see TcpSocket::updateKeys; returns the number of updated connections
   size_t connections() const;
   int port() const { return listener_.port(); }
@@ -156,6 +165,7 @@ class TcpServer {
     std::atomic<bool> done{false};
   };
   void acceptLoop();
+  bool add(std::shared_ptr<TcpSocket> sock, std::shared_ptr<TlsContext> tls);
   void reap(bool all);
 
   TcpListener listener_;

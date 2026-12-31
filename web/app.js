@@ -242,6 +242,7 @@ async function camera(id) {
     if (c.outputs.rtmp) list.push(["RTMP" + s.toUpperCase(), `rtmp${s}://${host}:${p["rtmp" + s]}/live/${id}${q}`]);
     if (c.outputs.srt) list.push(["SRT", `srt://${host}:${p.srt}?mode=caller&streamid=${encodeURIComponent(`live/${id}${q}`)}` + (c.security.encrypt ? `&passphrase=${pull?.keys?.current.srt_passphrase ?? "…"}` : "")]);
     if (c.outputs.webrtc && p.webrtc) list.push(["WebRTC", `https://${host}:${p.https}/whep/${id}${q}`], ["Browser", `https://${host}:${p.https}/watch.html#camera=${id}${key && `&${key}`}`]);
+    if (c.outputs.rtsp && p.onvif) list.push(["ONVIF", `http://${host}:${p.onvif}/onvif/camera/${id}/device_service`]);
     if (c.outputs.hls) list.push(["HLS", `https://${host}:${p.https}/hls/${id}/index.m3u8${q}`]);
     if (c.outputs.dash) list.push(["DASH", `https://${host}:${p.https}/dash/${id}/manifest.mpd${q}`]);
     return list;
@@ -469,7 +470,9 @@ async function security() {
             h("td", {}, t.expires ? (t.expires < now() ? state("bad", "Expired") : day(t.expires)) : "Unlimited"), h("td", { class: "num" }, h("button", { class: "danger", "aria-label": `Remove the token of ${t.name}`, onclick: run(async () => {
               if (!(await confirmDialog(`Remove the token of ${t.name}?`, "It cannot connect again. Connections that are open now end when you revoke the key of the camera.", "Remove token", true))) return;
               await api("DELETE", `/api/tokens/${t.id}`); await reload();
-            }) }, "Remove"))))))), create),
+            }) }, "Remove"))))))), create,
+        status.ports.onvif > 0 && [h("dl", {}, h("dt", {}, "Video management systems (ONVIF)"), h("dd", { class: "mono" }, `http://${status.public_host || location.hostname}:${status.ports.onvif}/onvif/device_service`)),
+          h("p", { class: "muted small" }, "One device with all cameras that the token allows. Any user name, and the token as the password. Programs that expect a device for each camera find those addresses on the pages of the cameras.")]),
       h("div", { class: "columns" },
         h("section", { class: "card" }, h("div", { class: "head" }, h("h2", { class: "grow" }, "Signing key"), h("button", { onclick: run(async () => { await api("POST", "/api/signing/key", {}); poll(); }, "New signing key in use") }, "Change key now")),
           h("p", { class: "muted" }, "Signs the video of all cameras. Receivers need nothing when it changes: its certificate is part of the video."),
@@ -491,7 +494,7 @@ async function security() {
 async function settings() {
   const s = await api("GET", "/api/settings");
   const error = h("p", { class: "formerror", role: "alert" }), note = h("div", {});
-  const PORTS = { https: "Web page, HLS and DASH (HTTPS)", http: "Web page without encryption (HTTP)", rtsps: "RTSPS", rtsp: "RTSP", rtmps: "RTMPS", rtmp: "RTMP", srt: "SRT (UDP)", webrtc: "WebRTC (UDP)" };
+  const PORTS = { https: "Web page, HLS and DASH (HTTPS)", http: "Web page without encryption (HTTP)", rtsps: "RTSPS", rtsp: "RTSP", rtmps: "RTMPS", rtmp: "RTMP", srt: "SRT (UDP)", webrtc: "WebRTC (UDP)", onvif: "ONVIF, for video management systems" };
   const form = h("form", { "data-keep": "settings", onsubmit: async (e) => {
     e.preventDefault();
     const f = e.target.elements;
@@ -499,7 +502,7 @@ async function settings() {
     await run(async () => {
       try {
         const r = await api("PUT", "/api/settings", { name: f.name.value, public_host: f.public_host.value, http_bind: f.http_bind.value, bind: f.bind.value, ports: Object.fromEntries(Object.keys(PORTS).map((p) => [p, Number(f["port_" + p].value) || 0])),
-          srt_latency_ms: Number(f.latency.value), signing_hours: Number(f.signing.value), certificate_days: Number(f.certificate.value), trusted_roots: f.roots.value, tls_cert: f.tls_cert.value, tls_key: f.tls_key.value, log_level: f.log.value });
+          discovery: f.discovery.checked, srt_latency_ms: Number(f.latency.value), signing_hours: Number(f.signing.value), certificate_days: Number(f.certificate.value), trusted_roots: f.roots.value, tls_cert: f.tls_cert.value, tls_key: f.tls_key.value, log_level: f.log.value });
         update(note, r.restart ? h("div", { class: "notice" }, "Restart the relay to use the new port or address of the web page.") : []);
       } catch (x) { error.textContent = x.message; throw x; }
     }, "Settings saved")();
@@ -508,7 +511,9 @@ async function settings() {
       field("Public host name or address", text("public_host", s.public_host, { placeholder: location.hostname }), "Used in addresses for receivers and in the certificate."))),
     h("section", { class: "card" }, h("h2", {}, "Ports"), h("p", { class: "muted" }, "0 switches a protocol off."), h("div", { class: "fields" }, Object.entries(PORTS).map(([p, label]) => field(label, text("port_" + p, s.ports[p], { type: "number", min: 0, max: 65535, required: true }))),
       field("Listen on address", text("bind", s.bind, { placeholder: "All" }), "For all ports except HTTP."), field("Listen on address for HTTP", text("http_bind", s.http_bind), "127.0.0.1 is this computer only. From elsewhere, HTTP only serves cameras without encryption."),
-      field("SRT latency (ms)", text("latency", s.srt_latency_ms, { type: "number", min: 20, max: 10000, required: true }), "About four times the round trip time of the slowest receiver."))),
+      field("SRT latency (ms)", text("latency", s.srt_latency_ms, { type: "number", min: 20, max: 10000, required: true }), "About four times the round trip time of the slowest receiver.")),
+      check("discovery", s.discovery, "Can be found when programs search the network for ONVIF cameras"),
+      h("p", { class: "muted small" }, "ONVIF without encryption: names, events and movements can be read in the network, but not the passwords. The video of encrypted cameras stays encrypted. If all your systems know HTTPS, switch it off: ONVIF is on the HTTPS port as well.")),
     h("section", { class: "card" }, h("h2", {}, "Keys and certificates"), h("div", { class: "fields" }, field("Change the signing key every (hours)", text("signing", s.signing_hours, { type: "number", min: 0, max: 8784, required: true }), "0: only by hand."),
       field("Change the server certificate every (days)", text("certificate", s.certificate_days, { type: "number", min: 1, max: 360, required: true })),
       field("Trusted certificates (PEM)", h("textarea", { name: "roots", value: s.trusted_roots }), "Root certificates of other relays, of signing cameras and of servers, in addition to those of the operating system.", true),

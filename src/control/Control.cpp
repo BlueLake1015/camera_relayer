@@ -12,11 +12,12 @@ using onvif::bad;
 using vss::xml::Node;
 
 static constexpr size_t kKeptEvents = 500;
-static constexpr int64_t kMoveMs = 2500;  // a movement ends if it is not renewed
+static constexpr double kMoveSeconds = 2.5;  // a movement ends if it is not renewed
 
 json CameraEvent::toJson() const {
   json j = {{"id", id}, {"ms", ms}, {"kind", kind}, {"text", text}, {"topic", topic}};
   if (state) j["active"] = active;
+  if (!source.empty()) j["source"] = source;
   return j;
 }
 
@@ -375,7 +376,8 @@ void LocalControl::received(const Node& m) {
   e.topic = topic;
   e.text = kind.text;
   if (e.text.empty()) e.text = topic.substr(topic.find_last_of("/:") + 1);
-  if (!where.empty()) e.text += " (" + where.substr(0, 60) + ")";
+  e.source = where.substr(0, 60);
+  if (!where.empty()) e.text += " (" + e.source + ")";
   const auto operation = message->attr("PropertyOperation");
   if (on || operation == "Deleted") {
     e.state = true;
@@ -471,9 +473,11 @@ void LocalControl::execute(const json& c) {
     std::string velocity;
     if (panTilt) velocity += std::format("<tt:PanTilt x=\"{:.3f}\" y=\"{:.3f}\"/>", x, y);
     if (zoom) velocity += std::format("<tt:Zoom x=\"{:.3f}\"/>", z);
-    movingUntil_ = util::steadyMs() + kMoveMs;  // also if the answer gets lost
-    call("ContinuousMove", "<Velocity>" + velocity + "</Velocity><Timeout>PT3S</Timeout>");
-    movingUntil_ = util::steadyMs() + kMoveMs;
+    const double seconds = c.contains("seconds") && c["seconds"].is_number() ? std::clamp(c["seconds"].get<double>(), 0.1, 60.0) : kMoveSeconds;
+    const auto end = [&] { return util::steadyMs() + static_cast<int64_t>(seconds * 1000); };
+    movingUntil_ = end();  // also if the answer gets lost
+    call("ContinuousMove", std::format("<Velocity>{}</Velocity><Timeout>PT{}S</Timeout>", velocity, static_cast<int>(seconds) + 1));
+    movingUntil_ = end();
   } else if (action == "stop") {
     movingUntil_ = 1;
     halt();

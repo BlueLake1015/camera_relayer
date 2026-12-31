@@ -206,6 +206,7 @@ inline std::string statusText(int code) {
     case 501: return "Not Implemented";
     case 503: return "Service Unavailable";
     case 505: return "RTSP Version Not Supported";
+    case 551: return "Option not supported";
     default: return "Error";
   }
 }

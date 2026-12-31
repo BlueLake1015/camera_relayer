@@ -1,4 +1,4 @@
-"""End-to-end tests: e2e.py <camera-relayer> <sdk> <chain|players|inputs|cameras|webrtc|control|ui> [--keep]
+"""End-to-end tests: e2e.py <camera-relayer> <sdk> <chain|players|inputs|cameras|webrtc|control|vms|ui> [--keep]
 
   chain    relay B takes the pictures of relay A over all six protocols, while A changes its
            encryption keys every 10 seconds and its signing key twice
@@ -6,6 +6,7 @@
   inputs   unencrypted sources in all protocols, access control, revocation, restart
   webrtc   WHIP and WHEP with FFmpeg and between relays, also over a bad network
   control  moving a camera, its events, speaking through it, also through another relay
+  vms      the relay as an ONVIF device: search, logins, streams, tunnels, moving, events, speaking
   cameras  all other kinds of cameras: HTTP, UDP, multicast, tunnels, logins, foreign DASH, ONVIF
   ui       the Qt interface, used like by a person. Its pictures are kept with --keep
 
@@ -60,7 +61,7 @@ def tcp_ports(n):
 
 
 def free_ports():
-    return dict(zip(["http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "webrtc"], tcp_ports(8)))
+    return dict(zip(["http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "webrtc", "onvif"], tcp_ports(9)))
 
 
 def fragment_time(data):
@@ -78,7 +79,7 @@ def fragment_time(data):
 
 def udp_block(n):
     """First of n consecutive UDP ports. Every group searches in its own range."""
-    first = 24000 + 1100 * ["chain", "players", "inputs", "ui", "cameras", "webrtc", "control"].index(group)
+    first = 24000 + 1100 * ["chain", "players", "inputs", "ui", "cameras", "webrtc", "control", "vms"].index(group)
     for base in range(first, first + 1100, n):
         block = []
         try:
@@ -95,12 +96,12 @@ def udp_block(n):
 
 
 class Relay:
-    def __init__(self, name, roots=""):
+    def __init__(self, name, roots="", discovery=False):
         self.name, self.dir = name, tmp / name
         self.dir.mkdir()
         self.ports = free_ports()
         (self.dir / "settings.json").write_text(json.dumps({"server": {
-            "name": name, "public_host": "localhost", "bind": "127.0.0.1", "ports": self.ports, "trusted_roots": roots, "log_level": "debug"}}))
+            "name": name, "public_host": "localhost", "bind": "127.0.0.1", "ports": self.ports, "trusted_roots": roots, "log_level": "debug", "discovery": discovery}}))
         subprocess.run([program, "--set-password", "--data", str(self.dir)], input=b"test password\n", check=True, env=ENV, stdout=subprocess.DEVNULL)
         self.log = open(tmp / f"{name}.log", "wb")
         self.start()
@@ -211,7 +212,7 @@ def rtmp_camera(relay, id, video="h264b", s=""):
 
 
 def rtsp_camera(relay, id, video, s=""):
-    camera(f"rtsp{s}://127.0.0.1:{relay.ports['rtsp' + s]}/live/{id}?key={id}key", video, "alaw", *(["-ca_file", relay.rootfile] if s else []), "-f", "rtsp", "-rtsp_transport", "tcp")
+    return camera(f"rtsp{s}://127.0.0.1:{relay.ports['rtsp' + s]}/live/{id}?key={id}key", video, "alaw", *(["-ca_file", relay.rootfile] if s else []), "-f", "rtsp", "-rtsp_transport", "tcp")
 
 
 def srt_camera(relay, id, video):
@@ -561,7 +562,8 @@ def cameras():
         for id, c in b.cameras().items():
             seen.setdefault(id, []).append(c["fps"])
     # Some bring pictures that they have kept at first. Then: no gaps, and not faster than the camera.
-    uneven = {id: rates for id, rates in seen.items() if not all(20 < r < 30 for r in rates[-3:])}
+    # Single values waver, because HLS and DASH come in pieces of a second.
+    uneven = {id: rates for id, rates in seen.items() if not (21 < sum(rates[-4:]) / 4 < 29 and all(14 < r < 40 for r in rates[-4:]))}
     status = b.api("GET", "/api/status")
     problems = [f"{e['camera']}: {e['text']}" for e in status["events"] if e["id"] > mark and e["level"] != "info"]
     for c in status["cameras"]:
@@ -839,6 +841,252 @@ def control():
         check(code == 0 or os.name == "nt", f"relay {r.name} stops cleanly ({code})")
 
 
+# ---------------------------------------------------------------- video management systems
+def vms():
+    import re
+    a = Relay("a")
+    b = Relay("b", roots=a.root, discovery=True)
+    c = Relay("c", roots=b.root)
+    a.add("feed", push_input("feed"), {"encrypt": False, "sign": "off", "require_token": False})
+    rtsp_camera(a, "feed", "h264")
+    a.wait(["feed"])
+    speaker = simulated.TalkingCamera(a.ports["rtsp"])
+    login = f"{simulated.USER}:{simulated.PASSWORD.replace(':', '%3A')}@127.0.0.1"
+    device = simulated.OnvifCamera("Dome", "", True)
+    b.add("dome", {"type": "pull", "url": f"rtsp://{login}:{speaker.port}/live/feed"}, {"encrypt": True}, control={"url": f"127.0.0.1:{device.port}", "profile": "low"})
+    b.add("hall", push_input("hall"), {"encrypt": False})
+    b.add("dock", push_input("dock"), {"encrypt": True})
+    b.api("PUT", "/api/cameras/hall", dict(b.api("GET", "/api/cameras/hall"), name="Hall & <Stairs>"))
+    hall = rtsp_camera(b, "hall", "h264")
+    rtsp_camera(b, "dock", "h265")
+    b.wait(["dome", "hall", "dock"])
+    tokens = {"guard": b.token(name="Guard", control=True), "viewer": b.token(name="Viewer"), "one": b.token("hall", name="One")}
+    port = b.ports["onvif"]
+    guard, viewer, one = (simulated.OnvifClient(port, t) for t in tokens.values())
+    names = lambda answer: re.findall(r'Profiles token="(\w+)"', answer)
+    value = lambda answer, name: (re.search(rf"<[\w]+:{name}(?: [^>]*)?>([^<]*)<", answer) or ["", ""])[1]
+    end = time.time() + 15
+    while time.time() < end and "PTZConfiguration" not in guard.call("media", "GetProfiles")[1]:
+        time.sleep(0.2)
+
+    # ---- found by a search
+    here = f"http://127.0.0.1:{port}/onvif/device_service"
+    found = simulated.search()
+    check(here in found and "/name/b" in found[here] and "Profile/Streaming" in found[here], f"a search finds the relay: {found.get(here)}")
+    check(f"http://127.0.0.1:{a.ports['onvif']}/onvif/device_service" not in found, "not one that does not want that")
+    others = [simulated.search("dn:Printer"), simulated.search(scopes="onvif://www.onvif.org/name/other")]
+    check(not any(here in f for f in others) and here in simulated.search(scopes="onvif://www.onvif.org/type"), "only if it is meant")
+    check(here not in [x["url"] for x in b.api("POST", "/api/onvif/find", {})] and here in [x["url"] for x in c.api("POST", "/api/onvif/find", {})], "it does not find itself, but another relay finds it")
+
+    # ---- logins
+    check(all(guard.call("device", x, login=False)[0] == 200 for x in ("GetSystemDateAndTime", "GetServices", "GetCapabilities", "GetServiceCapabilities")), "time and services without a login")
+    for text, client in (("right", viewer), ("4 minutes late", simulated.OnvifClient(port, tokens["viewer"], minutes=-4))):
+        check(names(client.call("media", "GetProfiles")[1]) == ["dome", "hall", "dock"], f"login: {text}")
+    for text, client in (("wrong", simulated.OnvifClient(port, "x" * 16)), ("empty", simulated.OnvifClient(port, "")), ("from yesterday", simulated.OnvifClient(port, tokens["viewer"], minutes=-1440))):
+        status, answer = client.call("media", "GetProfiles")
+        check(status == 400 and "ter:NotAuthorized" in answer and "dome" not in answer, f"login refused: {text}")
+    status, headers, answer = viewer.send("POST", "/onvif/media_service", viewer.message("media", "GetProfiles", login=False))
+    check(status == 401 and headers["WWW-Authenticate"].startswith("Digest") and b"dome" not in answer, "no login: the relay asks for one")
+    plain = viewer.message("media", "GetProfiles", login=False)
+    check(viewer.digest("POST", "/onvif/media_service", plain)[0] == 200 and viewer.digest("POST", "/onvif/media_service", plain, "wrong")[0] == 401, "login of HTTP")
+    used, elsewhere = viewer.message("media", "GetProfiles"), simulated.OnvifClient(port, "", source="127.0.0.2")
+    first, again, stolen = viewer.send("POST", "/onvif/media_service", used)[0], viewer.send("POST", "/onvif/media_service", used)[0], elsewhere.send("POST", "/onvif/media_service", used)[0]
+    check((first, again, stolen) == (200, 200, 400), f"a recorded login does not work from another computer: {first} {again} {stolen}")
+    for text, body in (("no XML", b"hello"), ("no request", b"<a/>"), ("something unknown", viewer.message("device", "FactoryDefault")), ("a large one", b"<a>" + b"x" * 100000 + b"</a>"), ("deep", b"<a>" * 5000)):
+        status, _, answer = viewer.send("POST", "/onvif/device_service", body)
+        check(status in (400, 500) and b"Fault" in answer, f"answer to {text}: {status}")
+
+    # ---- who sees what
+    single = simulated.OnvifClient(port, tokens["guard"], camera="hall")
+    check(names(one.call("media", "GetProfiles")[1]) == ["hall"] and names(single.call("media2", "GetProfiles")[1]) == ["hall"], "one camera, because of the token or of the address")
+    check(one.call("media", "GetStreamUri", "<ProfileToken>dome</ProfileToken>")[0] == 400 and names(simulated.OnvifClient(port, tokens["one"], camera="dome").call("media", "GetProfiles")[1]) == [], "others stay hidden")
+    who = [(value(x.call("device", "GetDeviceInformation")[1], "SerialNumber"), value(x.call("device", "GetNetworkInterfaces")[1], "HwAddress")) for x in (guard, viewer, one, single)]
+    check(who[0] == who[1] and len(set(who)) == 3 and all(mac.startswith("02:") for _, mac in who), f"each is a device of its own: {who}")
+    for service in ("media", "media2"):
+        answer = guard.call(service, "GetProfiles", "<Type>All</Type>" if service == "media2" else "")[1]
+        parts = dict(zip(names(answer), re.findall(r"<\w+:Profiles .*?</\w+:Profiles>", answer, re.S)))
+        got = {k: (value(p, "Encoding"), value(p, "Width"), value(p, "FrameRateLimit"), "PTZ" in p, "AudioOutput" in p) for k, p in parts.items()}
+        check(got["dome"] == ("H264", "640", "25", True, True) and got["hall"] == ("H264", "640", "25", False, False) and got["dock"][0] == ("H265" if service == "media2" else "G711"), f"{service}: {got}")
+        check("Hall &amp; &lt;Stairs&gt;" in parts["hall"], f"{service}: the name of the camera")
+        check("PTZ" not in viewer.call(service, "GetProfiles", "<Type>All</Type>" if service == "media2" else "")[1], f"{service}: no controls with a token for viewing")
+    keep = "<Configuration token='dome'><tt:Encoding>{}</tt:Encoding><tt:Resolution><tt:Width>{}</tt:Width><tt:Height>360</tt:Height></tt:Resolution></Configuration>"
+    check([guard.call("media", "SetVideoEncoderConfiguration", keep.format(*x))[0] for x in (("H264", 640), ("H264", 1280), ("JPEG", 640))] == [200, 400, 400], "the video is as it is")
+
+    # ---- the streams
+    def uri(camera, protocol="RTSP"):
+        old = f"<StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>{protocol}</tt:Protocol></tt:Transport></StreamSetup><ProfileToken>{camera}</ProfileToken>"
+        answers = guard.call("media", "GetStreamUri", old)[1], guard.call("media2", "GetStreamUri", f"<Protocol>{'RtspOverHttp' if protocol == 'HTTP' else protocol}</Protocol><ProfileToken>{camera}</ProfileToken>")[1]
+        check(value(answers[0], "Uri") == value(answers[1], "Uri"), f"{camera} over {protocol}: {value(answers[0], 'Uri')} {value(answers[1], 'Uri')}")
+        return value(answers[0], "Uri")
+    check(uri("hall") == f"rtsp://127.0.0.1:{b.ports['rtsp']}/live/hall" and uri("dome") == f"rtsps://127.0.0.1:{b.ports['rtsps']}/live/dome", "addresses")
+    check(uri("hall", "HTTP") == f"http://127.0.0.1:{port}/live/hall" and uri("dome", "HTTP") == f"https://127.0.0.1:{b.ports['https']}/live/dome", "addresses through HTTP: an encrypted camera needs HTTPS")
+
+    def play(address, password, *options):
+        address = address.replace("://", f"://vms:{password}@").replace("127.0.0.1", HOST if "rtsps" in address or "https" in address else "127.0.0.1")
+        return ffmpeg(*options, "-i", address.replace("https://", "rtsp://").replace("http://", "rtsp://"), "-t", 1.5, "-c", "copy", "-f", "null", "-", env=dict(ENV, SSL_CERT_FILE=str(b.rootfile)))
+    secure = ["-rtsp_transport", "tcp", "-ca_file", b.rootfile]
+    tests = {"RTSP with a digest login": (play(uri("hall"), tokens["viewer"], "-rtsp_transport", "tcp"), False),
+             "RTSP over UDP": (play(uri("hall"), tokens["viewer"], "-rtsp_transport", "udp"), False),
+             "RTSPS": (play(uri("dome"), tokens["viewer"], *secure), False),
+             "RTSP with a wrong password is refused": (play(uri("hall"), "wrong", "-rtsp_transport", "tcp"), True),
+             "a camera that the token does not allow is refused": (play(uri("dome"), tokens["one"], *secure), True),
+             "RTSP through HTTP": (play(uri("hall", "HTTP"), tokens["viewer"], "-rtsp_transport", "http"), False),
+             "RTSP through HTTPS": (play(uri("dome", "HTTP"), tokens["viewer"], "-rtsp_transport", "https"), False),
+             "an encrypted camera through HTTP is refused": (play(f"http://127.0.0.1:{port}/live/dome", tokens["viewer"], "-rtsp_transport", "http"), True)}
+    for text, (p, refused) in tests.items():
+        check(fails(p) == refused, text + ("" if refused or not p.returncode else ": " + p.stderr.read().decode()[-300:]))
+
+    # ---- pictures
+    status, answer = guard.call("media", "GetSnapshotUri", "<ProfileToken>hall</ProfileToken>")
+    path = re.sub(r"^http://[^/]+", "", value(answer, "Uri"))
+    status, headers, jpeg = one.digest("GET", path)
+    check(status == 200 and headers["Content-Type"] == "image/jpeg" and jpeg[:2] == b"\xff\xd8" and jpeg[-2:] == b"\xff\xd9" and len(jpeg) > 5000, f"a picture: {len(jpeg)} bytes from {path}")
+    check(one.digest("GET", path.replace("hall", "dome"))[0] == 404 and one.send("GET", path)[0] == 401, "not without a login, and not of other cameras")
+    far = simulated.OnvifClient(port, tokens["viewer"], source="127.0.0.2")
+    check(far.digest("GET", path)[0] == 200 and far.digest("GET", path.replace("hall", "dome"))[0] == 403 and value(guard.call("media2", "GetSnapshotUri", "<ProfileToken>dome</ProfileToken>")[1], "Uri").startswith("https://"), "of encrypted cameras only over HTTPS")
+    status, data, _ = b.request("GET", f"/onvif/snapshot/dock.jpg?token={tokens['viewer']}", cookie=False)
+    check(status == 200 and data[:2] == b"\xff\xd8", "one of an H.265 camera over HTTPS")
+
+    # ---- moving
+    profile = "<ProfileToken>dome</ProfileToken>"
+    velocity = '<Velocity><tt:PanTilt x="0.5" y="-0.25"/><tt:Zoom x="0"/></Velocity>'
+    for action, content in (("ContinuousMove", profile + velocity), ("GotoPreset", profile + "<PresetToken>1</PresetToken>"), ("SetPreset", profile), ("Stop", profile)):
+        status, answer = viewer.call("ptz", action, content)
+        check(status == 400 and "OperationProhibited" in answer, f"{action} needs a token with control")
+    check(not device.moves, "nothing has reached the camera")
+    status, answer = guard.call("ptz", "ContinuousMove", profile + velocity + "<Timeout>PT4S</Timeout>")
+    began = time.monotonic()
+    check(status == 200 and [m[1:] for m in device.moves] == [("ContinuousMove", [0.5, -0.25, 0.0])], f"moved: {device.moves}")
+    check(guard.call("ptz", "ContinuousMove", "<ProfileToken>hall</ProfileToken>" + velocity)[0] == 500, "a camera that cannot be moved")
+    status, answer = guard.call("ptz", "GetNodes")
+    check(re.findall(r'PTZNode token="(\w+)"', answer) == ["dome"] and "ContinuousPanTiltVelocitySpace" in answer and value(answer, "HomeSupported") == "true", "what it can do")
+
+    # ---- events, while it still moves
+    motion = '<TopicExpression xmlns="http://docs.oasis-open.org/wsn/b-2" Dialect="http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet">tns1:RuleEngine/CellMotionDetector//.|tns1:Device/Trigger/DigitalInput</TopicExpression>'
+    content = '<MessageContent xmlns="http://docs.oasis-open.org/wsn/b-2" Dialect="http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter">{}</MessageContent>'
+    subscriptions = {"all": (guard, guard.subscribe()), "motion": (viewer, viewer.subscribe(motion)), "one": (one, one.subscribe()),
+                     "hall": (viewer, viewer.subscribe(content.format('boolean(//tt:SimpleItem[@Name="Source" and @Value="hall"])')))}
+    first = {k: client.pull(at) for k, (client, at) in subscriptions.items()}
+    states = {(t, i.get("Source") or i.get("VideoSourceConfigurationToken")): (o, i.get("State") or i.get("IsMotion")) for t, o, i in first["all"]}
+    check(states == {("VideoSource/MotionAlarm", "dome"): ("Initialized", "false"), ("RuleEngine/CellMotionDetector/Motion", "dome"): ("Initialized", "false"), **{("VideoSource/SignalLoss", x): ("Initialized", "false") for x in ("dome", "hall", "dock")}}, f"states at the beginning: {states}")
+    check([t for t, _, _ in first["motion"]] == ["RuleEngine/CellMotionDetector/Motion"] and all(i["Source"] == "hall" for k in ("one", "hall") for _, _, i in first[k]) and len(first["one"]) == len(first["hall"]) == 1, f"filters: {first['motion']} {first['one']} {first['hall']}")
+    check(viewer.subscribe(content.format("count(//*)")).count("InvalidFilter") == 1, "a filter that is not supported is refused")
+    device.report("RuleEngine/CellMotionDetector/Motion", {"IsMotion": "true"})
+    begun = time.monotonic()
+    news = guard.pull(subscriptions["all"][1], 10)
+    check([(t, o, i.get("State") or i.get("IsMotion")) for t, o, i in news] == [("VideoSource/MotionAlarm", "Changed", "true"), ("RuleEngine/CellMotionDetector/Motion", "Changed", "true")] and time.monotonic() - begun < 1.5, f"motion after {time.monotonic() - begun:.2f} s: {news}")
+    device.report("Device/Trigger/DigitalInput", {"LogicalState": "true"}, {"InputToken": "Door 1"})
+    device.report("RuleEngine/LineDetector/Crossed", {"ObjectId": "15"}, {"Rule": "Fence"})
+    device.report("RuleEngine/CellMotionDetector/Motion", {"IsMotion": "false"})
+    time.sleep(1)
+    news = guard.pull(subscriptions["all"][1])
+    short = [(t.split("/")[-1], o, i.get("InputToken") or i.get("Rule"), i.get("LogicalState") or i.get("State") or i.get("IsMotion")) for t, o, i in news]
+    check(short == [("DigitalInput", "Changed", "dome/Door 1", "true"), ("Crossed", "", "Fence", None), ("MotionAlarm", "Changed", None, "false"), ("Motion", "Changed", "motion", "false")], f"more events: {short}")
+    news = viewer.pull(subscriptions["motion"][1])
+    check([t.split("/")[-1] for t, _, _ in news] == ["Motion", "DigitalInput", "Motion"], f"filtered: {news}")
+    check(one.pull(subscriptions["one"][1], 1) == [], "nothing for a token without this camera")
+    status, answer = viewer.call("events", "PullMessages", "<Timeout>PT1S</Timeout><MessageLimit>1</MessageLimit>", subscriptions["all"][1])
+    check(status == 400, "a subscription belongs to its token")
+    action = "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessages"
+    answer = guard.call("events", "PullMessages", "<Timeout>PT0S</Timeout><MessageLimit>1</MessageLimit>", subscriptions["all"][1], header=f'<a:Action xmlns:a="http://www.w3.org/2005/08/addressing">{action}Request</a:Action><a:MessageID xmlns:a="http://www.w3.org/2005/08/addressing">urn:uuid:7</a:MessageID>')[1]
+    check(value(answer, "Action") == action + "Response" and value(answer, "RelatesTo") == "urn:uuid:7", "answers say what they belong to")
+    check(guard.call("events", "Renew", "<TerminationTime>PT5M</TerminationTime>", subscriptions["all"][1])[0] == 200, "renewed")
+
+    while time.monotonic() < began + 4.7:
+        time.sleep(0.05)
+    check([m[1] for m in device.moves] == ["ContinuousMove", "Stop"] and 3.7 < device.moves[1][0] - began < 4.5, f"it has moved for {device.moves[-1][0] - began:.1f} s with one command")
+    status, answer = guard.call("ptz", "SetPreset", profile + "<PresetName>Door &amp; yard</PresetName>")
+    preset = value(answer, "PresetToken")
+    check(preset == "3" and 'token="3"><tt:Name>Door &amp; yard<' in guard.call("ptz", "GetPresets", profile)[1].replace("&amp;amp;", "&amp;"), f"a new position: {preset}")
+    done = [guard.call("ptz", x, profile + f"<PresetToken>{preset}</PresetToken>")[0] for x in ("GotoPreset", "RemovePreset", "GotoPreset")] + [guard.call("ptz", "GotoHomePosition", profile)[0]]
+    check(done == [200, 200, 500, 200], f"to it, away with it, home: {done}")
+
+    # ---- a camera fails
+    hall.kill()
+    start, news = time.time(), []
+    while time.time() - start < 15 and not news:
+        news = one.pull(subscriptions["one"][1])
+    check([(t, i) for t, _, i in news] == [("VideoSource/SignalLoss", {"Source": "hall", "State": "true"})], f"the loss of the signal after {time.time() - start:.1f} s: {news}")
+    check(guard.call("events", "Unsubscribe", "", subscriptions["all"][1])[0] == 200 and guard.call("events", "PullMessages", "<Timeout>PT1S</Timeout><MessageLimit>1</MessageLimit>", subscriptions["all"][1])[0] == 400, "the end of a subscription")
+
+    # ---- another relay takes the camera like any ONVIF camera: with video, control, events and sound
+    where = {"device": f"http://127.0.0.1:{port}/onvif/camera/dome/device_service", "user": "relay", "password": tokens["guard"], "verify_tls": True}
+    streams = c.api("POST", "/api/onvif/streams", where)["profiles"]
+    check(len(streams) == 1 and streams[0]["codec"] == "H.264" and streams[0]["ptz"] and streams[0]["audio"] == "G.711", f"another relay asks for the streams: {[dict(s, url='') for s in streams]}")
+    c.add("dome", {"type": "pull", "url": streams[0]["url"].replace("127.0.0.1", HOST)}, {"encrypt": True}, control={"url": where["device"], "user": "relay", "password": tokens["guard"], "profile": "dome"})
+    c.wait(["dome"])
+    own = c.token(control=True)
+    end = time.time() + 15
+    while time.time() < end:
+        state = c.ask("GET", "/control/dome", token=own)[1]["control"]
+        if state["ptz"] and state["events"] and state["talk"]:
+            break
+        time.sleep(0.2)
+    check(bool(state["ptz"]) and state["events"] and state["talk"], f"it can do everything: {state}")
+    c.ask("POST", "/control/dome", {"action": "move", "x": -1, "y": 0, "zoom": 0}, own)
+    c.ask("POST", "/control/dome", {"action": "stop"}, own)
+    check([m[1:] for m in device.moves[-2:]] == [("ContinuousMove", [-1.0, 0.0, 0.0]), ("Stop", "")], f"moved: {device.moves[-2:]}")
+    device.report("RuleEngine/CellMotionDetector/Motion", {"IsMotion": "true"})
+    news = c.ask("GET", f"/control/dome?after={state['last_event']}&wait=8", token=own)[1]["events"]
+    check([(e["kind"], e["active"]) for e in news][:1] == [("motion", True)], f"events: {news}")
+    status, j = c.ask("POST", "/control/dome/talk", {}, own)
+    if check(status == 201, f"speaking begins: {j}"):
+        begin, sent = time.monotonic(), 0
+        while sent < 2.5 * 8000:
+            piece = simulated.alaw_tone(0.1, at=sent)
+            c.ask("POST", f"/control/dome/talk/{j['session']}", piece, own, "audio/PCMA")
+            sent += len(piece)
+            if sent == 8000:
+                check(b.ask("GET", "/control/dome", token=tokens["viewer"])[1]["speaker"]["who"] == "Guard", "the first relay knows who speaks")
+            time.sleep(max(0, begin + sent / 8000 - time.monotonic()))
+        c.ask("DELETE", f"/control/dome/talk/{j['session']}", token=own)
+        time.sleep(1)
+        length, share, pause = speaker.tone()
+        check(2.2 < length < 2.6 and share > 0.9 and pause < 0.25, f"the camera hears {length:.2f} s through RTSP, {share * 100:.0f} % of it the tone, longest pause {pause * 1000:.0f} ms")
+        check(b.ask("GET", "/control/dome", token=tokens["viewer"])[1]["speaker"] is None, "the conversation has ended")
+
+    b.add("porch", {"type": "pull", "url": f"rtsp://{login}:{speaker.port}/live/feed"}, {"encrypt": False}, control={"events": False})
+    b.wait(["porch"])
+    end = time.time() + 10
+    while time.time() < end and not b.ask("GET", "/control/porch", token=tokens["viewer"])[1]["control"]["talk"]:
+        time.sleep(0.2)
+    speaker.heard, speaker.times = b"", []
+    answers = simulated.speak_over_udp(b.ports["rtsp"], "/live/porch", tokens["guard"], 2)
+    time.sleep(0.8)
+    length, share, pause = speaker.tone()
+    check(answers == [401, 200, 200, 200, 200] and 1.7 < length < 2.1 and share > 0.9 and pause < 0.25, f"sound in UDP packets: {answers}, {length:.2f} s, {share * 100:.0f} % of it the tone")
+    check(simulated.speak_over_udp(b.ports["rtsp"], "/live/porch", tokens["viewer"], 1) == [401, 551], "not with a token for viewing")
+
+    with socket.create_connection(("127.0.0.1", b.ports["rtsp"]), timeout=10) as s:  # one connection, two cameras: hall has no loudspeaker
+        both = []
+        for camera_id in ("porch", "hall"):
+            s.sendall(f"DESCRIBE rtsp://127.0.0.1/live/{camera_id}?token={tokens['guard']} RTSP/1.0\r\nCSeq: 1\r\nRequire: www.onvif.org/ver20/backchannel\r\n\r\n".encode())
+            time.sleep(0.5)
+            both.append(s.recv(65536).split()[1])
+    check(both == [b"200", b"551"], f"the permission to speak is for one camera: {both}")
+
+    def describe(token):
+        with b.tls.wrap_socket(socket.create_connection((HOST, b.ports["rtsps"])), server_hostname=HOST) as s:
+            s.settimeout(10)
+            s.sendall(f"DESCRIBE rtsps://{HOST}/live/dome?token={token} RTSP/1.0\r\nCSeq: 1\r\nRequire: www.onvif.org/ver20/backchannel\r\n\r\n".encode())
+            return s.recv(20) + s.recv(65536)
+    allowed, refused = describe(tokens["guard"]), describe(tokens["viewer"])
+    check(b" 200 " in allowed and b"a=sendonly" in allowed and b" 551 " in refused and b"Unsupported: www.onvif.org/ver20/backchannel" in refused, "speaking needs a token with control")
+
+    # ---- settings
+    b.api("PUT", "/api/settings", dict(b.api("GET", "/api/settings"), discovery=False))
+    time.sleep(1)
+    check(here not in simulated.search() and guard.call("device", "GetDiscoveryMode")[1].count("NonDiscoverable") == 1, "no longer found")
+    before = value(guard.call("device", "GetDeviceInformation")[1], "SerialNumber")
+    texts = "".join((r.dir / "settings.json").read_text() for r in (a, b, c)) + "".join((tmp / f"{n}.log").read_text(errors="replace") for n in "abc")
+    check(not any(t in texts for t in tokens.values()) and simulated.PASSWORD not in texts, "no passwords in files and logs")
+    b.process.terminate()
+    code = b.process.wait(timeout=20)
+    check(code == 0 or os.name == "nt", f"the relay stops cleanly ({code})")
+    b.start()
+    check(value(guard.call("device", "GetDeviceInformation")[1], "SerialNumber") == before, "after a restart it is the same device")
+
+
 # ---------------------------------------------------------------- Qt interface
 def ui():
     a = Relay("a")
@@ -846,7 +1094,7 @@ def ui():
     env = dict(ENV) if os.environ.get("DISPLAY") or os.name == "nt" else dict(ENV, QT_QPA_PLATFORM="offscreen")
     fresh = tmp / "fresh"
     fresh.mkdir()
-    (fresh / "settings.json").write_text(json.dumps({"server": {"name": "fresh", "bind": "127.0.0.1", "ports": free_ports()}}))
+    (fresh / "settings.json").write_text(json.dumps({"server": {"name": "fresh", "bind": "127.0.0.1", "ports": free_ports(), "discovery": False}}))
     first = subprocess.Popen([test, "--first-start"], env=dict(env, CAMERA_RELAYER_DATA=str(fresh)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     processes.append(first)
     feed = Relay("feed")
@@ -889,7 +1137,7 @@ def ui():
 
 started = time.time()
 try:
-    {"chain": chain, "players": players, "inputs": inputs, "cameras": cameras, "webrtc": webrtc, "control": control, "ui": ui}[group]()
+    {"chain": chain, "players": players, "inputs": inputs, "cameras": cameras, "webrtc": webrtc, "control": control, "vms": vms, "ui": ui}[group]()
 except Exception as e:
     import traceback
     traceback.print_exc()
