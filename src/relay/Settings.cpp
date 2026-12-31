@@ -82,7 +82,9 @@ json Camera::toJson(bool s) const {
           {"input",
            {{"type", inputType}, {"url", s ? url : maskUrl(url)}, {"transport", transport}, {"sdp", s ? sdp : (sdp.find("a=crypto") == sdp.npos ? sdp : kMask)},
             {"verify_tls", verifyTls}, {"publish_key", publishKey}, {"publish_passphrase", publishPassphrase}, {"camera", relayCamera},
-            {"token", s ? relayToken : mask(relayToken)}, {"protocol", relayProtocol}, {"rtp_port", rtpPort}}},
+            {"token", s ? relayToken : mask(relayToken)}, {"protocol", relayProtocol}, {"rtp_port", rtpPort},
+            {"device", device}, {"width", width}, {"height", height}, {"fps", fps}, {"format", format}, {"connector", connector}, {"sound", sound},
+            {"address", ndiAddress}, {"channel", channel}, {"media", media}, {"stream", stream}}},
           {"security", {{"encrypt", encrypt}, {"rotate_seconds", rotateSeconds}, {"sign", sign}, {"verify", verify}, {"require_token", requireToken}}},
           {"control", {{"url", onvifUrl}, {"user", onvifUser}, {"password", s ? onvifPassword : mask(onvifPassword)}, {"profile", onvifProfile}, {"events", onvifEvents}, {"talk", talk}}},
           {"outputs", outputs},
@@ -114,6 +116,17 @@ Camera Camera::fromJson(const json& j, const Camera* old) {
   }
   c.relayProtocol = text(in, "protocol", "srt");
   c.rtpPort = static_cast<int>(number(in, "rtp_port", 0, 0, 65532, "The RTP port"));
+  c.device = text(in, "device");
+  c.width = static_cast<int>(number(in, "width", 0, 0, 16384, "The width"));
+  c.height = static_cast<int>(number(in, "height", 0, 0, 16384, "The height"));
+  c.fps = number(in, "fps", 0, 0, 240, "The pictures per second");
+  c.format = text(in, "format");
+  c.connector = static_cast<int>(number(in, "connector", -1, -1, 63, "The connector"));
+  c.sound = text(in, "sound");
+  c.ndiAddress = text(in, "address");
+  c.channel = text(in, "channel");
+  c.media = text(in, "media", "udp");
+  c.stream = static_cast<int>(number(in, "stream", 0, 0, 1, "The stream"));
   c.encrypt = flag(sec, "encrypt", true);
   c.rotateSeconds = static_cast<int>(number(sec, "rotate_seconds", 3600, 0, 31 * 86400, "The time between key changes"));
   c.sign = text(sec, "sign", "relay");
@@ -168,6 +181,15 @@ void Camera::check() const {
     if (relayProtocol == "rtp" && rtpPort < 1024) bad("Enter the local port (1024 or above) to which the other relay sends RTP");
   } else if (inputType == "rtp") {
     if (sdp.find("m=") == std::string::npos) bad("Paste the SDP that describes the RTP stream");
+  } else if (inputType == "device") {
+    if (device.empty()) bad("Choose a USB camera or capture card");
+    if (!width != !height) bad("Enter both width and height, or neither");
+  } else if (inputType == "ndi") {
+    if (device.empty()) bad("Enter the name of the NDI source, like COMPUTER (Camera)");
+    if (ndiAddress.find_first_of(" /,") != ndiAddress.npos) bad("The address of an NDI source is a host, or host:port");
+  } else if (inputType == "gb28181") {
+    if (!isGbId(device) || !isGbId(channel)) bad("The ids of a GB/T 28181 device and its camera have 20 digits");
+    if (!std::set<std::string>{"udp", "tcp", "tcp-active"}.count(media)) bad("The video of GB/T 28181 comes over udp, tcp or tcp-active");
   } else if (inputType != "push") {
     bad("Unknown input type " + inputType);
   }
@@ -175,6 +197,7 @@ void Camera::check() const {
   if (!onvifUrl.empty() && onvifAddress(onvifUrl).empty()) bad("The ONVIF address must be a host or like http://192.168.1.20/onvif/device_service");
   if (publishKey.size() > 100 || publishKey.find_first_of(" ,=&?/#") != publishKey.npos) bad("The publish key must not contain spaces or , = & ? / #");
   if (!publishPassphrase.empty() && (publishPassphrase.size() < 10 || publishPassphrase.size() > 79)) bad("An SRT passphrase must have 10 to 79 characters");
+  if (encrypt && outputs.at("ndi")) bad("NDI is not encrypted: switch off either the output NDI or the encryption of this camera");
   if (rotateSeconds && rotateSeconds < 10) bad("Keys can be changed every 10 seconds at most");
   if (!std::set<std::string>{"relay", "keep", "off"}.count(sign)) bad("Unknown signing mode " + sign);
   if (!std::set<std::string>{"report", "require", "off"}.count(verify)) bad("Unknown verification mode " + verify);
@@ -207,8 +230,87 @@ Proof knows(std::string secret) {
 
 // ---------------------------------------------------------------- Server
 
+bool isGbId(const std::string& id) { return id.size() == 20 && id.find_first_not_of("0123456789") == id.npos; }
+
+// Letters and digits only, because some cameras and recorders take nothing else. 16 have 95 bits.
+static std::string letters(size_t count) {
+  static constexpr std::string_view kLetters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  std::string out;
+  while (out.size() < count)
+    for (const char c : crypto::randomBytes(32))
+      if (const auto n = static_cast<uint8_t>(c); n < 4 * kLetters.size() && out.size() < count) out += kLetters[n % kLetters.size()];
+  return out;
+}
+
+static json gbToJson(const GbSettings& g, bool s) {
+  json list = json::array();
+  for (const auto& p : g.platforms) {
+    json channels = json::array();
+    for (const auto& c : p.channels) channels.push_back({{"camera", c.camera}, {"id", c.id}});
+    list.push_back({{"key", p.key}, {"name", p.name}, {"host", p.host}, {"port", p.port}, {"transport", p.tcp ? "tcp" : "udp"}, {"server_id", p.serverId}, {"domain", p.domain},
+                    {"device_id", p.deviceId}, {"user", p.user}, {"password", s ? p.password : mask(p.password)}, {"enabled", p.enabled}, {"control", p.control}, {"events", p.events},
+                    {"channels", channels}});
+  }
+  return {{"enabled", g.enabled}, {"id", g.id}, {"password", g.password}, {"media_port", g.mediaPort}, {"platforms", list}};
+}
+
+static GbSettings gbFromJson(const json& j, const GbSettings& old) {
+  GbSettings g = old;
+  if (!j.is_object()) return g;
+  g.enabled = flag(j, "enabled", g.enabled);
+  g.id = text(j, "id", g.id);
+  g.password = text(j, "password", g.password);
+  g.mediaPort = static_cast<int>(number(j, "media_port", g.mediaPort, 1024, 65535 - GbSettings::kMediaPorts, "The first port for GB/T 28181 video"));
+  if (g.password.empty()) g.password = letters(12);
+  if (!isGbId(g.id)) bad("The GB/T 28181 id of the relay has 20 digits, like 34020000002000000001");
+  if (g.enabled && g.password.size() < 8) bad("The GB/T 28181 password must have at least 8 characters");
+  if (!j.contains("platforms")) return g;
+  g.platforms.clear();
+  for (const auto& x : j["platforms"]) {
+    GbPlatform p;
+    p.key = text(x, "key");
+    if (p.key.empty()) p.key = crypto::hex(crypto::randomBytes(4));
+    const auto was = std::find_if(old.platforms.begin(), old.platforms.end(), [&](auto& o) { return o.key == p.key; });
+    p.host = text(x, "host");
+    p.name = text(x, "name", p.host);
+    p.port = static_cast<int>(number(x, "port", 5060, 1, 65535, "The port of the platform"));
+    p.tcp = text(x, "transport", "udp") == "tcp";
+    p.serverId = text(x, "server_id");
+    p.domain = text(x, "domain");
+    if (p.domain.empty()) p.domain = p.serverId.substr(0, 10);
+    p.deviceId = text(x, "device_id");
+    p.user = text(x, "user");
+    p.password = text(x, "password");
+    if (p.password == kMask) {
+      if (was == old.platforms.end() || was->host != p.host) bad("enter the password again for the new address of the platform");
+      p.password = was->password;
+    }
+    p.enabled = flag(x, "enabled", true);
+    p.control = flag(x, "control", false);
+    p.events = flag(x, "events", true);
+    if (p.host.empty() || p.host.find_first_of(" /:@<>\"") != p.host.npos) bad("The address of a GB/T 28181 platform is a name or IPv4 address");
+    if (!isGbId(p.serverId) || !isGbId(p.deviceId)) bad("The ids of a GB/T 28181 platform and of this relay there have 20 digits");
+    if (p.domain.find_first_of(" @<>\"\r\n;") != p.domain.npos || p.user.find_first_of("\"\r\n\\") != p.user.npos) bad("The domain or user name of the GB/T 28181 platform has characters that are not possible");
+    std::set<std::string> ids = {p.deviceId, p.serverId}, cameras;
+    for (const auto& c : x.value("channels", json::array())) {
+      GbPlatform::Channel ch{text(c, "camera"), text(c, "id")};
+      if (!cameras.insert(ch.camera).second) bad("A camera is listed twice for the platform " + p.name);
+      p.channels.push_back(std::move(ch));
+    }
+    for (const auto& c : p.channels)
+      if (!c.id.empty() && (!isGbId(c.id) || !ids.insert(c.id).second)) bad("Every camera needs a GB/T 28181 id of its own with 20 digits");
+    // Ids for the others: the area of the relay's own id, "132" for a network camera, and a number.
+    for (auto& c : p.channels)
+      for (int n = 1; c.id.empty(); ++n)
+        if (const auto id = p.deviceId.substr(0, 10) + std::format("132{:07}", n); ids.insert(id).second) c.id = id;
+    if (std::any_of(g.platforms.begin(), g.platforms.end(), [&](auto& o) { return o.serverId == p.serverId; })) bad("There are two GB/T 28181 platforms with the id " + p.serverId);
+    g.platforms.push_back(std::move(p));
+  }
+  return g;
+}
+
 json Server::toJson(bool s) const {
-  return {{"id", id}, {"name", name}, {"public_host", publicHost}, {"http_bind", httpBind}, {"bind", bind}, {"ports", ports}, {"discovery", discovery}, {"srt_latency_ms", srtLatencyMs},
+  return {{"id", id}, {"name", name}, {"public_host", publicHost}, {"http_bind", httpBind}, {"bind", bind}, {"ports", ports}, {"discovery", discovery}, {"gb28181", gbToJson(gb, s)}, {"srt_latency_ms", srtLatencyMs},
           {"signing_hours", signingHours}, {"certificate_days", certificateDays}, {"tls_cert", certPem}, {"tls_key", s ? keyPem : mask(keyPem)},
           {"trusted_roots", trustedRoots}, {"log_level", logLevel}};
 }
@@ -222,12 +324,21 @@ Server Server::fromJson(const json& j, const Server* old) {
   s.httpBind = text(j, "http_bind", s.httpBind);
   s.bind = text(j, "bind", s.bind);
   std::set<int> used;
+  const bool gb = flag(j.value("gb28181", json::object()), "enabled", s.gb.enabled);
   if (j.contains("ports"))
     for (auto& [name, port] : s.ports) port = static_cast<int>(number(j["ports"], name.c_str(), port, 0, 65535, "A port"));
   for (const auto& [name, port] : s.ports)
-    if (port && name != "srt" && name != "webrtc" && !used.insert(port).second) bad("Port " + std::to_string(port) + " is used twice");
+    if (port && name != "srt" && name != "webrtc" && !(name == "sip" && !gb) && !used.insert(port).second) bad("Port " + std::to_string(port) + " is used twice");
   if (s.ports["srt"] && s.ports["srt"] == s.ports["webrtc"]) bad("SRT and WebRTC cannot use the same UDP port");
   if (!s.ports["https"] && !s.ports["http"]) bad("The web page needs a port");
+  s.gb = gbFromJson(j.value("gb28181", json()), s.gb);
+  if (s.gb.enabled) {
+    if (!s.ports["sip"]) bad("GB/T 28181 needs a port");
+    for (const auto& [name, port] : s.ports)
+      if (port >= s.gb.mediaPort && port < s.gb.mediaPort + GbSettings::kMediaPorts) bad(std::format("Port {} is one of the ports for GB/T 28181 video, {} to {}", port, s.gb.mediaPort, s.gb.mediaPort + GbSettings::kMediaPorts - 1));
+    for (const char* name : {"srt", "webrtc"})
+      if (s.ports["sip"] == s.ports[name]) bad("GB/T 28181 cannot use the UDP port of SRT or WebRTC");
+  }
   s.discovery = flag(j, "discovery", s.discovery);
   s.srtLatencyMs = static_cast<int>(number(j, "srt_latency_ms", s.srtLatencyMs, 20, 10000, "The SRT latency"));
   s.signingHours = static_cast<int>(number(j, "signing_hours", s.signingHours, 0, 24 * 366, "The life of a signing key"));
@@ -266,6 +377,13 @@ Settings::Settings(const Vault& vault, fs::path file) : vault_(vault), file_(std
   try {
     json server = j.value("server", json::object());
     if (server.contains("tls_key")) server["tls_key"] = open(server["tls_key"], "tls_key");
+    if (server.contains("gb28181")) {
+      auto& g = server["gb28181"];
+      if (g.contains("password")) g["password"] = open(g["password"], "gb_password");
+      if (g.contains("platforms"))
+        for (auto& p : g["platforms"])
+          if (p.contains("password")) p["password"] = open(p["password"], "gb_password");
+    }
     Server base;
     base.name = "relay";
     const auto id = server.value("id", "");
@@ -301,6 +419,8 @@ void Settings::save() {
   };
   json server = server_.toJson(true), cams = json::array(), tokens = json::array();
   seal(server["tls_key"], "tls_key");
+  seal(server["gb28181"]["password"], "gb_password");
+  for (auto& p : server["gb28181"]["platforms"]) seal(p["password"], "gb_password");
   for (const auto& c : cameras_) {
     json j = c.toJson(true);
     for (const char* k : {"url", "publish_key", "publish_passphrase", "token", "sdp"}) seal(j["input"][k], k);
@@ -370,12 +490,7 @@ void Settings::removeCamera(const std::string& id) {
 }
 
 AccessToken Settings::addToken(const std::string& name, std::vector<std::string> cameras, int64_t expiresMs, bool control) {
-  // 95 bits. Only 16 letters and digits, because some video recorders do not take more as a password.
-  static constexpr std::string_view kLetters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  std::string secret;
-  while (secret.size() < 16)
-    for (const char c : crypto::randomBytes(32))
-      if (const auto n = static_cast<uint8_t>(c); n < 4 * kLetters.size() && secret.size() < 16) secret += kLetters[n % kLetters.size()];
+  const auto secret = letters(16);
   std::lock_guard lock(mu_);
   tokens_.push_back({crypto::hex(crypto::randomBytes(4)), name, secret, std::move(cameras), util::nowMs(), expiresMs, control});
   save();

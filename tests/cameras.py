@@ -222,6 +222,13 @@ def ulaw(b):
     return -v if b & 128 else v
 
 
+def alaw(b):
+    b ^= 0x55
+    e, m = b >> 4 & 7, b & 15
+    v = (m << 4) + 8 if e == 0 else (m << 4) + 264 << (e - 1)
+    return v if b & 128 else -v
+
+
 def alaw_tone(seconds, frequency=440, at=0):
     """G.711 A-law with 8 kHz"""
     out = bytearray()

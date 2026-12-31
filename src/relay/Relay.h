@@ -22,6 +22,10 @@
 
 namespace relay {
 
+namespace gb {
+class Service;
+}
+
 struct Event {
   uint64_t id;
   int64_t ms;
@@ -52,6 +56,10 @@ class Relay {
   // onvif::probe() with {"device","user","password","verify_tls"}, or with "camera", "control" and "input" as
   // in the configuration of a camera, where passwords may be masked.
   json askCamera(const json& j) const;
+  // {"devices":[...],"microphones":[{"id","name"}]} of this computer
+  json findDevices() const;
+  json findNdi(const std::string& hosts) const;  // ndi::find()
+  json findGb() const;                           // gb::Service::find()
 
   // ---- monitoring
   json status() const;
@@ -114,6 +122,7 @@ class Relay {
   void stopCamera(const std::string& id);
   void startServers();
   void stopServers();
+  void startGb();
   std::shared_ptr<webrtc::Server> webrtcServer() const;
   std::vector<std::string> webrtcHosts(std::vector<std::string> hosts) const;
   void applyCertificate();
@@ -142,6 +151,7 @@ class Relay {
   std::unique_ptr<vss::rtmp::RtmpServer> rtmp_, rtmps_;
   std::unique_ptr<vss::srt::SrtServer> srt_;
   std::shared_ptr<webrtc::Server> webrtc_;
+  std::shared_ptr<gb::Service> gb_;
   json serverErrors_ = json::object();
 
   mutable std::mutex eventMu_;

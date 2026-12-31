@@ -13,6 +13,7 @@ std::string randomToken(size_t bytes = 24);  // base64url, no padding
 std::string md5(std::string_view data);       // raw digest
 std::string sha1(std::string_view data);      // raw digest
 std::string sha256(std::string_view data);    // raw digest
+std::string sm3(std::string_view data);       // raw digest, GB/T 32905
 std::string hmacSha1(std::string_view key, std::string_view data);
 std::string hmacSha256(std::string_view key, std::string_view data);
 

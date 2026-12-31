@@ -624,6 +624,16 @@ void WebServer::routes(httplib::Server& s, bool tls) {
     reply(r, relay_.findCameras());
   }));
   s.Post("/api/onvif/streams", on([this](const Req& q, Res& r) { reply(r, relay_.askCamera(body(q))); }));
+  // Cameras and microphones of this computer, sources of NDI
+  s.Post("/api/devices/find", on([this](const Req& q, Res& r) {
+    body(q);
+    reply(r, relay_.findDevices());
+  }));
+  s.Post("/api/gb28181/find", on([this](const Req& q, Res& r) {
+    body(q);
+    reply(r, relay_.findGb());
+  }));
+  s.Post("/api/ndi/find", on([this](const Req& q, Res& r) { reply(r, relay_.findNdi(body(q).value("hosts", ""))); }));
   for (const bool restart : {true, false})
     s.Post(restart ? "/api/restart" : "/api/stop", on([this, restart](const Req& q, Res& r) {
       body(q);

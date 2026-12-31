@@ -26,6 +26,9 @@ struct Camera {
   //   push   the camera connects to this relay with RTMP, RTSP, SRT or WebRTC (WHIP) and the publish key
   //   rtp    RTP or SRTP to a local port, described by an SDP
   //   relay  another camera relayer
+  //   device   a USB camera or capture card of this computer
+  //   ndi      an NDI source in the network
+  //   gb28181  a camera that has registered with this relay, or with a recorder that has
   std::string inputType = "pull";
   std::string url, sdp;
   std::string transport = "tcp";  // of RTSP: tcp, udp, multicast, http (tunnel)
@@ -33,6 +36,14 @@ struct Camera {
   std::string publishKey, publishPassphrase;
   std::string relayCamera, relayToken, relayProtocol = "srt";
   int rtpPort = 0;
+  std::string device;             // of this computer, name of the NDI source, or id of what has registered
+  int width = 0, height = 0, connector = -1;  // of a device; 0 and -1 leave it to the relay
+  double fps = 0;
+  std::string format, sound;      // sound: microphone, "" for none
+  std::string ndiAddress;         // host:port, for NDI sources that a search does not find
+  std::string channel;            // gb28181: id of the camera
+  std::string media = "udp";      // gb28181: udp, tcp (the camera connects), tcp-active (the relay does)
+  int stream = 0;                 // gb28181: 0 main, 1 sub
 
   bool encrypt = true;
   int rotateSeconds = 3600;       // 0: only by hand
@@ -46,7 +57,7 @@ struct Camera {
   bool talk = true;  // speaking through the camera, if it can do that
 
   bool requireToken = true;
-  std::map<std::string, bool> outputs = {{"rtsp", true}, {"rtmp", true}, {"srt", true}, {"hls", true}, {"dash", true}, {"webrtc", true}};
+  std::map<std::string, bool> outputs = {{"rtsp", true}, {"rtmp", true}, {"srt", true}, {"hls", true}, {"dash", true}, {"webrtc", true}, {"ndi", false}};
   double segmentSeconds = 2;
   std::vector<PushTarget> push;
 
@@ -71,13 +82,40 @@ struct AccessToken {
 using Proof = std::function<bool(const std::string& secret)>;
 Proof knows(std::string secret);  // was sent as it is
 
+// A platform of GB/T 28181 with which this relay registers like a recorder.
+struct GbPlatform {
+  struct Channel {
+    std::string camera, id;
+    bool operator==(const Channel&) const = default;
+  };
+  std::string key;                // made once, tells them apart
+  std::string name, host, serverId, domain, deviceId, user, password;
+  int port = 5060;
+  bool tcp = false;               // for the messages; the platform chooses it for the video
+  bool enabled = true, control = false, events = true;
+  std::vector<Channel> channels;  // the cameras that it gets
+  bool operator==(const GbPlatform&) const = default;
+};
+
+// GB/T 28181: cameras and recorders register with the relay, the relay with other platforms.
+struct GbSettings {
+  bool enabled = false;
+  std::string id = "34020000002000000001", password;  // of this relay, for the cameras
+  int mediaPort = 30000;          // first of kMediaPorts, TCP and UDP
+  std::vector<GbPlatform> platforms;
+  static constexpr int kMediaPorts = 500;
+  std::string domain() const { return id.substr(0, 10); }
+  bool operator==(const GbSettings&) const = default;
+};
+
 struct Server {
   std::string id;                     // 32 hex digits, made once: tells relays apart
   std::string name;                   // of this relay
   std::string publicHost;             // host name or address in links and in the certificate
   std::string httpBind = "127.0.0.1", bind;  // `bind` is for all other ports, empty: all addresses
-  std::map<std::string, int> ports = {{"http", 8090}, {"https", 8443}, {"rtsp", 8554}, {"rtsps", 8322}, {"rtmp", 1935}, {"rtmps", 1936}, {"srt", 9000}, {"webrtc", 8189}, {"onvif", 8899}};
+  std::map<std::string, int> ports = {{"http", 8090}, {"https", 8443}, {"rtsp", 8554}, {"rtsps", 8322}, {"rtmp", 1935}, {"rtmps", 1936}, {"srt", 9000}, {"webrtc", 8189}, {"onvif", 8899}, {"sip", 5060}};
   bool discovery = true;              // answers when programs search the network for ONVIF cameras
+  GbSettings gb;
   int srtLatencyMs = 200;
   int signingHours = 24;              // life of a signing key, 0: only by hand
   int certificateDays = 90;           // life of our server certificate
@@ -123,5 +161,6 @@ class Settings {
 };
 
 inline constexpr const char* kMask = "********";
+bool isGbId(const std::string& id);  // 20 digits
 
 }  // namespace relay

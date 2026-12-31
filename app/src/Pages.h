@@ -146,7 +146,7 @@ class SettingsPage : public Page {
   Q_OBJECT
  public:
   SettingsPage(Api& api, Relay& relay);
-  void refresh() override {}
+  void refresh() override { showPlatforms(); }
   void opened() override;
 
  private:
@@ -155,12 +155,18 @@ class SettingsPage : public Page {
   void addTrusted();
   void showTrusted();
   void setCertificateText();
+  void editPlatform(int index);  // -1: a new one
+  void showPlatforms();
 
   QJsonObject loaded_;
   QLineEdit *name_, *host_, *bind_, *httpBind_;
   QVector<QPair<QString, QSpinBox*>> ports_;
   QSpinBox *latency_, *signing_, *certificate_;
-  QCheckBox* discovery_;
+  QCheckBox *discovery_, *gb_;
+  QLineEdit *gbId_, *gbPassword_;
+  QSpinBox* gbMedia_;
+  QListWidget* platformList_;
+  QJsonArray platforms_;
   QComboBox* log_;
   QListWidget* trusted_;
   QList<QSslCertificate> roots_;

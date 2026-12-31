@@ -50,6 +50,34 @@ bool Digest::matches(const std::string& method, const std::string& password) con
   return crypto::constantTimeEquals(response, h(a1 + ":" + nonce + (qop.empty() ? "" : ":" + nc + ":" + cnonce + ":" + qop) + ":" + a2));
 }
 
+std::string Digest::answer(const std::string& challenge, const std::string& method, const std::string& uri, const std::string& user, const std::string& password) {
+  const auto low = util::toLower(challenge);
+  if (low.rfind("digest", 0) != 0) return {};
+  const auto value = [&](const std::string& key) -> std::string {
+    for (size_t at = 0; (at = low.find(key + "=", at)) != low.npos; at += key.size()) {
+      if (at && low[at - 1] != ' ' && low[at - 1] != ',') continue;
+      at += key.size() + 1;
+      if (at < challenge.size() && challenge[at] == '"') return challenge.substr(at + 1, challenge.find('"', at + 1) - at - 1);
+      return challenge.substr(at, challenge.find_first_of(", ", at) - at);
+    }
+    return {};
+  };
+  const auto algorithm = value("algorithm"), realm = value("realm"), nonce = value("nonce"), opaque = value("opaque"), kind = util::toLower(algorithm);
+  if (!kind.empty() && kind != "md5" && kind != "sha-256" && kind != "sm3") return {};
+  const auto h = [&](const std::string& s) { return crypto::hex(kind == "sha-256" ? crypto::sha256(s) : kind == "sm3" ? crypto::sm3(s) : crypto::md5(s)); };
+  const auto a1 = h(user + ":" + realm + ":" + password), a2 = h(method + ":" + uri);
+  std::string out = "Digest username=\"" + user + "\", realm=\"" + realm + "\", nonce=\"" + nonce + "\", uri=\"" + uri + "\"";
+  if (value("qop").empty()) {
+    out += ", response=\"" + h(a1 + ":" + nonce + ":" + a2) + "\"";
+  } else {
+    const auto own = crypto::hex(crypto::randomBytes(8));
+    out += ", qop=auth, nc=00000001, cnonce=\"" + own + "\", response=\"" + h(a1 + ":" + nonce + ":00000001:" + own + ":auth:" + a2) + "\"";
+  }
+  if (!algorithm.empty()) out += ", algorithm=" + algorithm;
+  if (!opaque.empty()) out += ", opaque=\"" + opaque + "\"";
+  return out;
+}
+
 std::string Digest::challenge(const std::string& realm, const std::string& nonce, bool stale) {
   return "Digest realm=\"" + realm + "\", qop=\"auth\", nonce=\"" + nonce + "\", algorithm=MD5" + (stale ? ", stale=true" : "");
 }

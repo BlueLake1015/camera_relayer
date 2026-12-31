@@ -20,7 +20,7 @@ function(relay_import name file)
                         INTERFACE_INCLUDE_DIRECTORIES "${RELAY_SDK}/include")
 endfunction()
 
-foreach(lib avformat avcodec avutil swscale swresample srt ssl crypto)
+foreach(lib avdevice avfilter avformat avcodec avutil swscale swresample srt ssl crypto)
   if(MSVC)
     set(file "${RELAY_SDK}/lib/msvc/${lib}.lib")
     if(lib MATCHES "^(ssl|crypto)$")
@@ -35,7 +35,7 @@ foreach(lib avformat avcodec avutil swscale swresample srt ssl crypto)
 endforeach()
 
 add_library(relay_ffmpeg INTERFACE)
-target_link_libraries(relay_ffmpeg INTERFACE relay_dep_avformat relay_dep_avcodec relay_dep_avutil
+target_link_libraries(relay_ffmpeg INTERFACE relay_dep_avdevice relay_dep_avfilter relay_dep_avformat relay_dep_avcodec relay_dep_avutil
                       relay_dep_swscale relay_dep_swresample)
 add_library(relay_srt INTERFACE)
 target_link_libraries(relay_srt INTERFACE relay_dep_srt)
@@ -46,7 +46,6 @@ if(WIN32)
   target_link_libraries(relay_srt INTERFACE ws2_32)
   set_property(TARGET relay_dep_crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES ws2_32 crypt32)
   file(GLOB RELAY_RUNTIME "${RELAY_SDK}/bin/*.dll")
-  list(FILTER RELAY_RUNTIME EXCLUDE REGEX "avdevice")
 endif()
 
 function(relay_copy_runtime target)

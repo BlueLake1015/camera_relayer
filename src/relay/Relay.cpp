@@ -6,9 +6,14 @@
 #include <stdexcept>
 
 #include "Paths.h"
+#include "capture/DeviceSource.h"
+#include "capture/Sound.h"
 #include "control/Onvif.h"
 #include "core/TlsTrust.h"
+#include "gb28181/Source.h"
 #include "media/Ffmpeg.h"
+#include "ndi/Output.h"
+#include "ndi/Source.h"
 
 namespace relay {
 
@@ -31,6 +36,10 @@ struct Relay::Runtime {
   std::unique_ptr<vss::ingest::FFmpegSource> source;
   std::unique_ptr<Upstream> upstream;
   std::unique_ptr<webrtc::WhepSource> whep;
+  std::unique_ptr<capture::DeviceSource> device;
+  std::shared_ptr<ndi::Source> ndi;
+  std::shared_ptr<ndi::Output> ndiOutput;
+  std::unique_ptr<gb::Source> gb;
   std::shared_ptr<CameraControl> control;
   std::shared_ptr<Voice> voice;
 
@@ -46,7 +55,17 @@ Relay::Relay(fs::path dataDir)
     : data_(std::move(dataDir)),
       vault_(data_ / "master.key"),
       settings_(vault_, data_ / "settings.json"),
-      identity_(vault_, data_ / "identity.json", settings_.server().name) {}
+      identity_(vault_, data_ / "identity.json", settings_.server().name) {
+  gb::Host host{hub_,
+                [this](const std::string& id) -> std::optional<gb::CameraInfo> {
+                  const auto r = find(id);
+                  if (!r || !r->config.enabled || r->config.encrypt) return std::nullopt;
+                  return gb::CameraInfo{r->config.name, r->out && r->out->live()};
+                },
+                [this](const std::string& id) { return control(id); }, [this](const std::string& id) { return voice(id); },
+                [this](const std::string& id, const std::string& who) { return speak(id, who); }};
+  gb_ = std::make_shared<gb::Service>(data_ / "gb28181.json", std::move(host), [this](const std::string& level, const std::string& text) { event(level, "", text); });
+}
 
 Relay::~Relay() { stop(); }
 
@@ -58,6 +77,7 @@ void Relay::start() {
   applyCertificate();
   hub_.setAuthorizer([this](const AuthRequest& r) { return authorize(r); });
   startServers();
+  startGb();
   for (const auto& c : settings_.cameras()) startCamera(c);
   thread_ = std::thread([this] { loop(); });
 }
@@ -71,7 +91,9 @@ void Relay::stop() {
     std::lock_guard lock(mu_);
     for (const auto& [id, r] : cameras_) ids.push_back(id);
   }
+  gb_->hurry();
   for (const auto& id : ids) stopCamera(id);
+  gb_->stop();  // after the cameras have ended their calls
 }
 
 // FFmpeg and our own requests accept the roots of the system and those of the settings.
@@ -148,6 +170,36 @@ void Relay::startServers() {
   for (const auto& [name, text] : errors.items()) event("error", "", name + ": " + text.get<std::string>());
 }
 
+void Relay::startGb() {
+  const auto s = settings_.server();
+  const int port = s.ports.at("sip");
+  // What a camera or platform out there has to know is not the address in the own network.
+  auto names = std::make_shared<std::pair<std::mutex, std::pair<int64_t, std::string>>>();
+  const auto address = [bind = s.bind, host = s.publicHost, names](const std::string& remote) -> std::string {
+    if (!bind.empty() && bind != "0.0.0.0") return bind;
+    if (!host.empty() && vss::net::hostScope(remote) == vss::net::HostScope::Public) {
+      std::lock_guard lock(names->first);
+      auto& [until, found] = names->second;
+      if (util::steadyMs() > until) {
+        until = util::steadyMs() + 60000;
+        found.clear();
+        for (const auto& a : vss::net::resolve(host))
+          if (found.empty() && a.find(':') == a.npos) found = a;
+      }
+      if (!found.empty()) return found;
+    }
+    const auto own = vss::net::localAddressFor(remote);
+    return own.empty() ? "127.0.0.1" : own;
+  };
+  const bool ok = gb_->start(s.gb, s.bind, port, address);
+  {
+    std::lock_guard lock(mu_);
+    serverErrors_.erase("sip");
+    if (!ok) serverErrors_["sip"] = "Port " + std::to_string(port) + " is not available";
+  }
+  if (!ok) event("error", "", "GB/T 28181: port " + std::to_string(port) + " is not available");
+}
+
 void Relay::stopServers() {
   std::unique_ptr<vss::rtsp::RtspServer> a, b;
   std::unique_ptr<vss::rtmp::RtmpServer> c, d;
@@ -178,6 +230,8 @@ static bool isDash(const Camera& c) {
   return c.inputType == "pull" && u && u->scheme.rfind("http", 0) == 0 && (u->path.find(".mpd") != u->path.npos || u->pathAndQuery().find("format=mpd") != u->path.npos);
 }
 
+static gb::Address gbAddress(const Camera& c) { return {c.device, c.channel, c.media == "tcp" ? gb::Way::Listen : c.media == "tcp-active" ? gb::Way::Connect : gb::Way::Udp, c.stream}; }
+
 void Relay::startCamera(const Camera& c) {
   auto r = std::make_shared<Runtime>();
   r->config = c;
@@ -205,6 +259,11 @@ void Relay::startCamera(const Camera& c) {
       whip |= p.url.rfind("whip", 0) == 0;
       hub_.subscribe(p.url.rfind("whip", 0) == 0 ? rtc : p.url.rfind("rt", 0) == 0 && p.url.rfind("rtmp", 0) != 0 ? r->stream : web, push);
       r->pushes.push_back(std::move(push));
+    }
+    if (c.outputs.at("ndi")) {
+      r->ndiOutput = std::make_shared<ndi::Output>(c.id, c.name);
+      r->ndiOutput->startWorker();
+      hub_.subscribe(r->stream, r->ndiOutput);
     }
     r->audio = std::make_shared<AudioStage>(r->web);
     r->audio->startWorker();
@@ -234,6 +293,15 @@ void Relay::startCamera(const Camera& c) {
     } else if (c.inputType == "pull" && c.url.rfind("whep", 0) == 0) {
       r->whep = std::make_unique<webrtc::WhepSource>(hub_, input, c.url, c.verifyTls);
       r->whep->start();
+    } else if (c.inputType == "device") {
+      r->device = std::make_unique<capture::DeviceSource>(hub_, input, c.id, capture::DeviceConfig{c.device, {c.width, c.height, c.fps, c.format, c.connector}, c.sound});
+      r->device->start();
+    } else if (c.inputType == "ndi") {
+      r->ndi = std::make_shared<ndi::Source>(hub_, input, c.id, c.device, c.ndiAddress);
+      r->ndi->start();
+    } else if (c.inputType == "gb28181") {
+      r->gb = std::make_unique<gb::Source>(gb_, hub_, input, c.id, gbAddress(c));
+      r->gb->start();
     } else if (c.inputType != "push") {
       vss::ingest::SourceConfig s;
       s.stream = input;
@@ -260,7 +328,8 @@ void Relay::startCamera(const Camera& c) {
     }
   }
   if (c.enabled) {
-    r->control = makeControl(c);
+    // Many NDI cameras can be moved over ONVIF as well, which has more functions.
+    r->control = r->ndi && c.onvifUrl.empty() ? std::make_shared<ndi::Control>(r->ndi) : makeControl(c);
     r->control->start();
     r->voice = std::make_shared<Voice>([control = r->control](std::string* err) { return control->voice(err); });
   }
@@ -269,6 +338,7 @@ void Relay::startCamera(const Camera& c) {
 }
 
 std::shared_ptr<CameraControl> Relay::makeControl(const Camera& c) const {
+  if (c.inputType == "gb28181") return std::make_shared<gb::Control>(gb_, gbAddress(c), c.onvifEvents, c.talk);
   if (c.inputType == "relay") return std::make_shared<RemoteControl>(c.url, c.relayCamera, c.relayToken, c.verifyTls);
   ControlConfig k;
   if (!c.onvifUrl.empty()) k.device = onvif::deviceUrl(c.onvifUrl);
@@ -300,6 +370,9 @@ void Relay::stopCamera(const std::string& id) {
   if (r->upstream) r->upstream->stop();
   if (r->source) r->source->stop();
   if (r->whep) r->whep->stop();
+  if (r->device) r->device->stop();
+  if (r->ndi) r->ndi->stop();
+  if (r->gb) r->gb->stop();
   hub_.kick(r->stream + "~in");  // a camera that pushes
   const auto drop = [&](const std::string& stream, auto& sink) {
     if (!sink) return;
@@ -309,6 +382,7 @@ void Relay::stopCamera(const std::string& id) {
   drop(r->stream + "~in", r->secure);
   drop(r->stream, r->audio);
   drop(r->stream, r->rtcAudio);
+  drop(r->stream, r->ndiOutput);
   if (const auto s = webrtcServer()) {
     s->kick(r->stream + "~rtc");
     s->kick(r->stream + "~voice");
@@ -337,6 +411,9 @@ void Relay::putCamera(const json& config, bool create) {
   stopCamera(c.id);
   startCamera(c);
   event("info", c.id, old ? "Configuration changed" : "Camera added");
+  if (c.encrypt)
+    for (const auto& p : settings_.server().gb.platforms)
+      if (std::any_of(p.channels.begin(), p.channels.end(), [&](auto& x) { return x.camera == c.id; })) event("warn", c.id, "The platform " + p.name + " does not get this camera: GB/T 28181 is not encrypted, but the camera is");
 }
 
 void Relay::removeCamera(const std::string& id) {
@@ -346,6 +423,13 @@ void Relay::removeCamera(const std::string& id) {
   settings_.removeCamera(id);
   std::error_code ec;
   fs::remove(data_ / "keys" / (id + ".json"), ec);
+  auto server = settings_.server();
+  const auto before = server.gb;
+  for (auto& p : server.gb.platforms) std::erase_if(p.channels, [&](auto& c) { return c.camera == id; });
+  if (server.gb != before) {
+    settings_.setServer(server);
+    startGb();
+  }
   event("info", id, "Camera removed");
 }
 
@@ -365,10 +449,13 @@ bool Relay::putServer(const json& config) {
   auto a = old.ports, b = s.ports;
   const bool web = a["http"] != b["http"] || a["https"] != b["https"] || a["onvif"] != b["onvif"] || old.httpBind != s.httpBind || old.bind != s.bind;
   for (const char* k : {"http", "https", "onvif"}) a.erase(k), b.erase(k);
+  const bool sip = a["sip"] != b["sip"] || old.gb != s.gb || old.bind != s.bind || old.publicHost != s.publicHost;
+  a.erase("sip"), b.erase("sip");
   if (a != b || old.bind != s.bind || old.srtLatencyMs != s.srtLatencyMs) {
     stopServers();
     startServers();
   }
+  if (sip) startGb();
   if (old.trustedRoots != s.trustedRoots || old.name != s.name)
     for (const auto& c : settings_.cameras()) {
       stopCamera(c.id);
@@ -399,6 +486,16 @@ json Relay::findCameras() const {
     if (c["id"] != own) others.push_back(std::move(c));  // not this relay itself
   return others;
 }
+
+json Relay::findDevices() const {
+  json devices = json::array(), sounds = json::array();
+  for (const auto& d : capture::devices()) devices.push_back(d.toJson());
+  for (const auto& m : capture::microphones()) sounds.push_back({{"id", m.id}, {"name", m.name}});
+  return {{"devices", devices}, {"microphones", sounds}};
+}
+
+json Relay::findNdi(const std::string& hosts) const { return ndi::find(hosts); }
+json Relay::findGb() const { return gb_->find(); }
 
 json Relay::askCamera(const json& j) const {
   if (!j.contains("control")) return onvif::probe(j.value("device", ""), j.value("user", ""), j.value("password", ""), j.value("verify_tls", true));
@@ -770,6 +867,9 @@ json Relay::viewers() const {
       all.push_back(std::move(v));
     }
   }
+  for (const auto& link : gb_->links())
+    for (const auto& v : link["streams"])
+      all.push_back({{"id", "gb28181-" + v["id"].get<std::string>()}, {"camera", v["camera"]}, {"protocol", "gb28181"}, {"remote", v["remote"]}, {"cipher", ""}, {"since", util::isoTime(v["since"])}, {"bytes", v["bytes"]}});
   std::lock_guard lock(statMu_);
   for (const auto& [key, v] : http_) {
     const auto r = settings_.camera(v.camera);
@@ -798,7 +898,7 @@ json Relay::status() const {
       const auto in = hub_.find(r->stream + "~in");
       const json input = in ? in->toJson() : json::object();
       const json secure = r->secure->status();
-      const json source = r->upstream ? r->upstream->status() : r->source ? r->source->status() : r->whep ? r->whep->status() : json::object();
+      const json source = r->upstream ? r->upstream->status() : r->source ? r->source->status() : r->whep ? r->whep->status() : r->device ? r->device->status() : r->ndi ? r->ndi->status() : r->gb ? r->gb->status() : json::object();
       const bool live = input.value("live", false);
       std::string error = source.value("error", "");
       if (live) error = secure.value("error", "");
@@ -808,8 +908,11 @@ json Relay::status() const {
       j["uptime_s"] = live ? input.value("uptime_s", 0) : 0;
       j["bitrate_kbps"] = input.value("bitrate_kbps", 0);
       j["fps"] = input.value("fps", 0.0);
-      j["tracks"] = secure.value("input", json::array());
-      j["converted"] = secure.value("converted", false);
+      // Uncompressed pictures are converted before they get here.
+      const bool local = source.contains("tracks");
+      j["tracks"] = local ? (live ? source["tracks"] : json::array()) : secure.value("input", json::array());
+      j["converted"] = local ? source["converted"] : json(secure.value("converted", false));
+      if (local) j["left_out"] = source["dropped"];
       j["audio_converted"] = r->audio->converting();
       j["source_signature"] = live ? secure.value("source_signature", json()) : json();
       j["signing"] = secure.value("signing", json());
@@ -817,6 +920,7 @@ json Relay::status() const {
       if (source.contains("srtp")) j["srtp"] = source["srtp"];
       json pushes = json::array();
       for (const auto& p : r->pushes) pushes.push_back(p->status());
+      if (r->ndiOutput) pushes.push_back(r->ndiOutput->status());
       j["push"] = pushes;
       j["control"] = r->control->status();
       j["speaker"] = r->voice->status();
@@ -832,7 +936,7 @@ json Relay::status() const {
     errors = serverErrors_;
   }
   return {{"name", s.name}, {"version", kVersion}, {"now", util::nowMs()}, {"started", startedMs_}, {"public_host", s.publicHost}, {"discovery", s.discovery},
-          {"ports", s.ports}, {"errors", errors}, {"identity", identity_.toJson()}, {"signing_hours", s.signingHours}, {"cameras", cams}};
+          {"ports", s.ports}, {"errors", errors}, {"identity", identity_.toJson()}, {"signing_hours", s.signingHours}, {"cameras", cams}, {"gb28181", {{"enabled", s.gb.enabled}, {"platforms", gb_->links()}}}};
 }
 
 json Relay::history(const std::string& id) const {

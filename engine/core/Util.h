@@ -21,6 +21,10 @@ std::vector<std::string> split(std::string_view s, char sep, bool skipEmpty = tr
 std::string join(const std::vector<std::string>& v, std::string_view sep);
 std::string replaceAll(std::string s, std::string_view from, std::string_view to);
 
+// Text from outside for people and JSON: valid UTF-8 without control characters, at most `most` bytes.
+std::string plainText(std::string_view s, size_t most = 100);
+size_t utf8Length(std::string_view s);  // bytes of the character at the start, 0 if it is not valid
+
 std::string urlEncode(std::string_view s, bool keepSlash = false);
 std::string urlDecode(std::string_view s);
 std::map<std::string, std::string> parseQuery(std::string_view q);

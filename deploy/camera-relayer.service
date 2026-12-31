@@ -21,6 +21,10 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# USB cameras and capture cards: replace the next line by these three
+#   DeviceAllow=char-video4linux rw
+#   DeviceAllow=char-alsa rw
+#   SupplementaryGroups=video audio
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

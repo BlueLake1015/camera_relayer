@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <file name="directshow_camera.dll">
+    <comClass clsid="{3C1F3A0E-7C57-4B0B-9A55-6C1D4E0F1A21}" threadingModel="Both"/>
+  </file>
+</assembly>

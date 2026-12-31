@@ -1,5 +1,6 @@
 #pragma once
 #include <QDialog>
+#include <QHash>
 #include <QJsonObject>
 
 #include "Api.h"
@@ -16,6 +17,7 @@ class QStackedWidget;
 class QTableWidget;
 class QTabWidget;
 class QVBoxLayout;
+class SourcePage;
 
 // Adds or changes a camera. It stays open until the relay has accepted the values.
 class CameraDialog : public QDialog {
@@ -33,6 +35,7 @@ class CameraDialog : public QDialog {
   void checkControl();
   void addTarget(const QJsonObject& target);
   QJsonObject values() const;
+  void suggest(const QString& name);
 
   Api& api_;
   const QJsonObject old_;
@@ -42,12 +45,14 @@ class CameraDialog : public QDialog {
   QLineEdit *name_, *idEdit_, *url_, *publishKey_, *publishPassphrase_, *relayUrl_, *relayCamera_, *relayToken_;
   QComboBox *type_, *transport_, *protocol_, *sign_, *verify_;
   QStackedWidget* source_;
+  QHash<QString, SourcePage*> listed_;  // the pages of sources that the relay can list, by type
   QCheckBox *enabled_, *verifyTls_, *relayVerifyTls_, *encrypt_, *requireToken_;
   QLineEdit *onvifUrl_, *onvifUser_, *onvifPassword_;
   QCheckBox *onvifEvents_, *talk_;
   QPushButton* check_;
   QLabel* checked_;
   QWidget *ownControl_, *otherControl_;
+  QLabel* otherHint_;
   QString profile_;  // of ONVIF, for the address below
   QPlainTextEdit *sdp_, *cameraAddresses_;
   QSpinBox* rtpPort_;

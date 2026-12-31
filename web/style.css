@@ -94,6 +94,7 @@ td a.name:hover { text-decoration: underline; }
 .off { color: var(--muted); }
 
 /* ---- forms */
+[hidden] { display: none !important; }
 button, .button { font: inherit; font-size: 14px; padding: 6px 14px; min-height: 34px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); color: var(--text); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; white-space: nowrap; }
 button:hover, .button:hover { background: var(--sunken); }
 button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }

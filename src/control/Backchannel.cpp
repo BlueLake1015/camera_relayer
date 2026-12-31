@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "core/Digest.h"
+
 namespace relay {
 
 static constexpr const char* kRequire = "Require: www.onvif.org/ver20/backchannel";
@@ -27,30 +29,8 @@ Backchannel::~Backchannel() {
 std::string Backchannel::authorization(const std::string& method, const std::string& url) const {
   if (challenge_.empty() || user_.empty()) return {};
   if (util::toLower(challenge_).rfind("basic", 0) == 0) return "Authorization: Basic " + crypto::base64(user_ + ":" + password_);
-  const auto value = [&](const std::string& key) -> std::string {
-    const auto low = util::toLower(challenge_);
-    for (size_t at = 0; (at = low.find(key + "=", at)) != low.npos; at += key.size()) {
-      if (at && low[at - 1] != ' ' && low[at - 1] != ',') continue;
-      at += key.size() + 1;
-      if (at < challenge_.size() && challenge_[at] == '"') return challenge_.substr(at + 1, challenge_.find('"', at + 1) - at - 1);
-      return challenge_.substr(at, challenge_.find_first_of(", ", at) - at);
-    }
-    return {};
-  };
-  const auto algorithm = value("algorithm"), realm = value("realm"), nonce = value("nonce"), opaque = value("opaque");
-  const bool sha = util::toLower(algorithm).rfind("sha-256", 0) == 0;
-  const auto h = [&](const std::string& s) { return crypto::hex(sha ? crypto::sha256(s) : crypto::md5(s)); };
-  const auto a1 = h(user_ + ":" + realm + ":" + password_), a2 = h(method + ":" + url);
-  std::string out = "Authorization: Digest username=\"" + user_ + "\", realm=\"" + realm + "\", nonce=\"" + nonce + "\", uri=\"" + url + "\"";
-  if (value("qop").empty()) {
-    out += ", response=\"" + h(a1 + ":" + nonce + ":" + a2) + "\"";
-  } else {
-    const auto own = crypto::hex(crypto::randomBytes(8));
-    out += ", qop=auth, nc=00000001, cnonce=\"" + own + "\", response=\"" + h(a1 + ":" + nonce + ":00000001:" + own + ":auth:" + a2) + "\"";
-  }
-  if (!algorithm.empty()) out += ", algorithm=" + algorithm;
-  if (!opaque.empty()) out += ", opaque=\"" + opaque + "\"";
-  return out;
+  const auto digest = vss::Digest::answer(challenge_, method, url, user_, password_);
+  return digest.empty() ? "" : "Authorization: " + digest;
 }
 
 bool Backchannel::fill(int timeoutMs) {

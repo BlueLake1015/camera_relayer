@@ -13,6 +13,7 @@
 | [ONVIF Media Signing Framework](https://github.com/onvif/media-signing-framework) | b2b4b8a7 | MIT | `third_party/onvif-media-signing` |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib) | 0.18.3 | MIT | `third_party/cpp-httplib` |
 | [miniaudio](https://miniaud.io) | 0.11.26 | MIT-0 or public domain | `third_party/miniaudio` |
+| Header files of the [NDI](https://ndi.video) SDK | 6.3 | MIT, each file | `third_party/ndi` |
 | [nlohmann/json](https://github.com/nlohmann/json) | 3.11.3 | MIT | `third_party/nlohmann` |
 | [hls.js](https://github.com/video-dev/hls.js) | 1.5.17 | Apache-2.0 | `web/vendor` |
 
@@ -22,6 +23,12 @@ The licence texts of the libraries in `deps/` are in the folder `licenses` of th
 is linked with OpenSSL 3. Whoever distributes them has to offer the source code as well. An FFmpeg
 built without `--enable-gpl` and without x264 and x265 avoids that; cameras without H.264 or H.265
 then need another H.264 encoder in FFmpeg.
+
+**NDI®** is a registered trademark of Vizrt NDI AB. Only the header files are here. The library itself
+is proprietary: users install it themselves, and the program loads it if it is there. The
+header files point out that using them means agreeing to the licence of the SDK
+(http://ndi.link/ndisdk_license), which also has rules for programs that use NDI, such as naming the trademark and a link to
+https://ndi.video. Whoever distributes the program should read it.
 
 **Changes to the ONVIF library**, marked with "Camera Relayer" in the source:
 

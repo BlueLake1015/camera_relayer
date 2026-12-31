@@ -1,4 +1,4 @@
-"""End-to-end tests: e2e.py <camera-relayer> <sdk> <chain|players|inputs|cameras|webrtc|control|vms|ui> [--keep]
+"""End-to-end tests: e2e.py <camera-relayer> <sdk> <chain|players|inputs|cameras|webrtc|control|vms|gb28181|platforms|local|ui> [--keep]
 
   chain    relay B takes the pictures of relay A over all six protocols, while A changes its
            encryption keys every 10 seconds and its signing key twice
@@ -7,17 +7,23 @@
   webrtc   WHIP and WHEP with FFmpeg and between relays, also over a bad network
   control  moving a camera, its events, speaking through it, also through another relay
   vms      the relay as an ONVIF device: search, logins, streams, tunnels, moving, events, speaking
+  gb28181  cameras and a recorder that register over GB/T 28181
+  platforms  the relay as a device of GB/T 28181 platforms
+  local    devices of this computer and NDI, with a device and an NDI library that are only simulated
   cameras  all other kinds of cameras: HTTP, UDP, multicast, tunnels, logins, foreign DASH, ONVIF
   ui       the Qt interface, used like by a person. Its pictures are kept with --keep
 
 The groups are independent and take less than a minute each; ctest runs them at the same time.
 """
-import base64, json, os, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import base64, json, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cameras as simulated
+import gb28181 as gb
 
+for stream in (sys.stdout, sys.stderr):  # names of cameras do not fit into every console
+    stream.reconfigure(encoding="utf-8", errors="replace")
 program, sdk, group = str(Path(sys.argv[1]).resolve()), Path(sys.argv[2]).resolve(), sys.argv[3]
 EXE = ".exe" if os.name == "nt" else ""
 FFMPEG = str(sdk / "bin" / f"ffmpeg{EXE}")
@@ -61,7 +67,7 @@ def tcp_ports(n):
 
 
 def free_ports():
-    return dict(zip(["http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "webrtc", "onvif"], tcp_ports(9)))
+    return dict(zip(["http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "webrtc", "onvif", "sip"], tcp_ports(10)))
 
 
 def fragment_time(data):
@@ -79,7 +85,7 @@ def fragment_time(data):
 
 def udp_block(n):
     """First of n consecutive UDP ports. Every group searches in its own range."""
-    first = 24000 + 1100 * ["chain", "players", "inputs", "ui", "cameras", "webrtc", "control", "vms"].index(group)
+    first = 20000 + 1100 * ["chain", "players", "inputs", "ui", "cameras", "webrtc", "control", "vms", "local", "gb28181", "platforms"].index(group)
     for base in range(first, first + 1100, n):
         block = []
         try:
@@ -96,18 +102,18 @@ def udp_block(n):
 
 
 class Relay:
-    def __init__(self, name, roots="", discovery=False):
-        self.name, self.dir = name, tmp / name
+    def __init__(self, name, roots="", discovery=False, env=None, **server):
+        self.name, self.dir, self.env = name, tmp / name, dict(ENV, **(env or {}))
         self.dir.mkdir()
         self.ports = free_ports()
         (self.dir / "settings.json").write_text(json.dumps({"server": {
-            "name": name, "public_host": "localhost", "bind": "127.0.0.1", "ports": self.ports, "trusted_roots": roots, "log_level": "debug", "discovery": discovery}}))
+            "name": name, "public_host": "localhost", "bind": "127.0.0.1", "ports": self.ports, "trusted_roots": roots, "log_level": "debug", "discovery": discovery, **server}}))
         subprocess.run([program, "--set-password", "--data", str(self.dir)], input=b"test password\n", check=True, env=ENV, stdout=subprocess.DEVNULL)
         self.log = open(tmp / f"{name}.log", "wb")
         self.start()
 
     def start(self):
-        self.process = subprocess.Popen([program, "--data", str(self.dir), "--web", str(WEB)], stdout=self.log, stderr=self.log, env=ENV)
+        self.process = subprocess.Popen([program, "--data", str(self.dir), "--web", str(WEB)], stdout=self.log, stderr=self.log, env=self.env)
         processes.append(self.process)
         self.cookie = ""
         for _ in range(100):
@@ -225,6 +231,20 @@ def push_input(id, **more):
 
 
 FAST = {"encrypt": True, "rotate_seconds": 10, "sign": "relay"}
+
+
+def elementary(codec):
+    """Pictures for gb.Camera"""
+    options = picture(codec, "")
+    name = {"h264": "h264", "h265": "hevc"}[codec]
+    return gb.Video(ffmpeg(*options, "-bsf:v", f"{name}_metadata=aud=insert", "-f", name, "-"), codec)
+
+
+def until(fn, seconds=10):
+    end = time.time() + seconds
+    while not (x := fn()) and time.time() < end:
+        time.sleep(0.1)
+    return x
 
 
 # ---------------------------------------------------------------- relay to relay
@@ -393,6 +413,8 @@ def inputs():
 
     def stay():
         time.sleep(14)
+        # HLS and DASH come in pieces: one look can fall into a pause of a busy computer, some cannot.
+        until(lambda: all(c["fps"] > 20 for c in b.cameras().values()), 5)
         status = b.api("GET", "/api/status")
         problems = [f"{e['camera']}: {e['text']}" for e in status["events"] if e["id"] > mark and e["level"] != "info"]
         for c in status["cameras"]:
@@ -1088,6 +1110,267 @@ def vms():
 
 
 # ---------------------------------------------------------------- Qt interface
+def local():
+    ndi = tmp / "ndi"
+    ndi.mkdir()
+    simulation = {"CAMERA_RELAYER_TEST_DEVICE": "1", "CAMERA_RELAYER_NDI": str(Path(program).with_name("fake_ndi" + (".dll" if os.name == "nt" else ".so"))), "FAKE_NDI_DIR": str(ndi)}
+    a, b, c = Relay("a", env=simulation), Relay("b", env=simulation), Relay("c")
+    plain = {"encrypt": False}
+
+    # ---- devices of this computer
+    found = a.api("POST", "/api/devices/find", {})
+    test = next((d for d in found["devices"] if d["id"] == "test"), {})
+    check([(m["width"], m["height"], m["fps"]) for m in test.get("modes", [])] == [(1280, 720, [25, 10]), (640, 480, [25])] and "microphones" in found, f"devices found: {[d['name'] for d in found['devices']]}")
+    for text, body in {"Choose": {}, "both": {"device": "test", "width": 640}}.items():
+        status, answer, _ = a.request("POST", "/api/cameras", {"id": "x", "input": {"type": "device", **body}})
+        check(status == 400 and text in answer.decode(), f"refused: {answer.decode()}")
+    status, answer, _ = a.request("POST", "/api/cameras", {"id": "x", "input": {"type": "device", "device": "test"}, "outputs": {"ndi": True}})
+    check(status == 400 and "not encrypted" in answer.decode(), f"NDI needs a camera without encryption: {answer.decode()}")
+    a.add("desk", {"type": "device", "device": "test"}, plain, name="Desk PTZ", outputs={"ndi": True})
+    a.add("small", {"type": "device", "device": "test", "width": 640, "height": 480}, {"encrypt": True, "rotate_seconds": 10})
+    a.add("missing", {"type": "device", "device": "/dev/video99"}, plain)
+    a.add("wrong", {"type": "device", "device": "test", "width": 123, "height": 45}, plain)
+    a.wait(["desk", "small"])
+
+    # ---- NDI
+    sources = b.api("POST", "/api/ndi/find", {})
+    check([s["name"] for s in sources] == ["TESTER (Desk PTZ)"], f"NDI sources found: {sources}")
+    status, answer, _ = c.request("POST", "/api/ndi/find", {})
+    check(status == 400 and "ndi.video" in answer.decode(), f"without the library: {answer.decode()}")
+    b.add("far", {"type": "ndi", "device": "TESTER (Desk PTZ)"}, {"encrypt": True})
+    b.add("nobody", {"type": "ndi", "device": "NOBODY (Nothing)"}, plain)
+    c.add("far", {"type": "ndi", "device": "TESTER (Desk PTZ)"}, plain)
+    b.wait(["far"])
+    time.sleep(4)
+    cams = a.cameras()
+    check("not connected" in cams["missing"]["error"] and "size or format" in cams["wrong"]["error"], f"errors of devices: {cams['missing']['error']}; {cams['wrong']['error']}")
+    for relay, id, size, kind in ((a, "desk", (1280, 720), "device"), (a, "small", (640, 480), "device"), (b, "far", (1280, 720), "ndi")):
+        cam = relay.cameras()[id]
+        v, s = cam["tracks"]
+        check(cam["state"] == "live" and cam["protocol"] == kind and (v["width"], v["height"]) == size and v["codec"] in ("rawvideo", "wrapped_avframe") and s["codec"].startswith("pcm") and cam["converted"] and 22 < cam["fps"] < 28 and cam["left_out"] < 10, f"'{id}': {v['codec']} {v['width']}x{v['height']}, {cam['fps']} fps, {cam['left_out']} left out")
+    check("no NDI source" in b.cameras()["nobody"]["error"] and "ndi.video" in c.cameras()["far"]["error"], "errors of NDI")
+    shown = next(p for p in a.cameras()["desk"]["push"] if p["id"] == "ndi")
+    check(shown["state"] == "running" and shown["receivers"] == 1 and "TESTER (Desk PTZ)" in shown["target"], f"the camera as an NDI source: {shown}")
+
+    def record(relay, id, seconds=4):
+        out = tmp / f"{id}.mkv"
+        ffmpeg("-rtsp_transport", "tcp", "-ca_file", relay.rootfile, "-i", f"rtsp{'s' if id != 'desk' else ''}://{HOST}:{relay.ports['rtsps' if id != 'desk' else 'rtsp']}/live/{id}?token={relay.token(id)}", "-t", seconds, "-c", "copy", out).wait(timeout=25)
+        p = subprocess.run([FFMPEG, "-v", "info", "-i", str(out), "-af", "volumedetect", "-f", "null", "-"], env=ENV, capture_output=True, text=True).stderr
+        frames, volume = int((re.findall(r"frame= *(\d+)", p) or [0])[-1]), float((re.findall(r"mean_volume: (-?[\d.]+)", p) or [-99])[0])
+        verified = subprocess.run([program, "--verify", str(out), "--root", str(relay.rootfile)], env=ENV, capture_output=True, text=True).stdout
+        check(frames > seconds * 25 * 0.85 and volume > -40 and "valid" in verified.lower() and "invalid" not in verified.lower(), f"recording of '{id}': {frames} pictures, {volume} dB, {verified.strip()[-60:]}")
+    together(lambda: record(a, "desk"), lambda: record(a, "small"), lambda: record(b, "far"))
+
+    # ---- moving over NDI: left is positive there
+    guard = b.token(control=True)
+    go = lambda **command: b.ask("POST", "/control/far", command, guard)
+    check(until(lambda: b.ask("GET", "/control/far", token=guard)[1]["control"]["ptz"]) is not None, "the NDI camera can be moved")
+    go(action="move", x=0.5, y=-1, zoom=0.25)
+    go(action="stop")
+    go(action="goto", preset="3")
+    go(action="save", preset="4", name="Position 4")
+    moves = (ndi / "moves.txt").read_text().split("\n")
+    check(moves == ["move -0.500000 -1.000000", "zoom 0.250000", "move 0.000000 0.000000" if "move 0.0" in moves[2] else "move -0.000000 0.000000", "zoom 0.000000", "recall 3", "store 4", ""], f"moves: {moves}")
+    status, j = go(action="save", name="Door")
+    check(status == 400 and "Position 1" in j["error"], f"NDI only has numbers: {j}")
+
+    # ---- the source goes and comes back
+    desk = a.api("GET", "/api/cameras/desk")
+    desk["enabled"] = False
+    a.api("PUT", "/api/cameras/desk", desk)
+    check(until(lambda: "no NDI source" in b.cameras()["far"]["error"]), "the NDI source is gone")
+    desk["enabled"] = True
+    a.api("PUT", "/api/cameras/desk", desk)
+    b.wait(["far"], 20)
+    for r in (a, b, c):
+        r.process.terminate()
+        code = r.process.wait(timeout=20)
+        check(code == 0 or os.name == "nt", f"relay {r.name} stops cleanly ({code})")
+
+
+def gb28181():
+    own, password = "34020000002000000001", "register 123"
+    a = Relay("a", gb28181={"enabled": True, "id": own, "password": password, "media_port": udp_block(40)})
+    server = (own, a.ports["sip"])
+    h264, h265 = elementary("h264"), elementary("h265")
+    dome = gb.Camera("34020000001320000101", server, password, h264, shuffle=True)
+    shaky = gb.Camera("34020000001320000102", server, password, h264, sound=False, lose=400)
+    yard, park, alarm = "34020000001310000201", "34020000001310000202", "34020000001340000203"
+    recorder = gb.Camera("34020000001180000200", server, password, h265, tcp=True, channels={yard: "后院", park: "Car park", alarm: "Alarm input"})
+
+    # ---- registration
+    stranger = gb.Camera("34020000001320000199", server, "wrong", h264)
+    check(stranger.register().status == 401, "a camera with a wrong password is refused")
+    check(stranger.keepalive().status == 403 and stranger.alarm(stranger.id, 5, 2).status == 403, "and so are its messages")
+    first = dome.register()
+    check(first.status == 200 and re.match(r"20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}$", first["Date"]) and shaky.register().status == 200 and recorder.register().status == 200, f"the others are accepted and get the time: {first['Date']}")
+    found = until(lambda: (lambda f: f if sum(len(d["cameras"]) for d in f) >= 4 else None)(a.api("POST", "/api/gb28181/find", {})["devices"]), 8) or []
+    names = {c["id"]: c["name"] for d in found for c in d["cameras"]}
+    check(names == {dome.id: "Camera 101", shaky.id: "Camera 102", yard: "后院", park: "Car park"} and all(d["name"] == "设备" and d["online"] for d in found), f"what has registered: {names}")
+
+    # ---- video
+    add = lambda id, device, channel, way, **more: a.add(id, {"type": "gb28181", "device": device.id, "channel": channel, "media": way, **more}, {"encrypt": True})
+    add("dome", dome, dome.id, "udp")
+    add("shaky", shaky, shaky.id, "udp")
+    add("yard", recorder, yard, "tcp")
+    add("park", recorder, park, "tcp-active", stream=1)
+    a.wait(["dome", "shaky", "yard", "park"])
+    # They begin with what has come while FFmpeg looked at the stream.
+    until(lambda: all(20 < c["fps"] < 30 for c in a.cameras().values()), 15)
+    cams = a.cameras()
+    for id, codecs in {"dome": ["h264", "pcm_alaw"], "shaky": ["h264"], "yard": ["hevc", "pcm_alaw"], "park": ["hevc", "pcm_alaw"]}.items():
+        c = cams[id]
+        check([t["codec"] for t in c["tracks"]] == codecs and 20 < c["fps"] < 30 and c["tracks"][0]["width"] == 640, f"'{id}': {[t['codec'] for t in c['tracks']]}, {c['fps']} fps")
+    subject, sdp = dome.invites[0]["Subject"], dome.invites[0].body.decode()
+    check(subject.split(":")[0] == dome.id and subject.split(",")[1].startswith(own) and re.search(r"y=0\d{9}\r\n", sdp) and "streamnumber:1" in recorder.invites[-1].body.decode() + recorder.invites[0].body.decode(), f"the call: {subject}")
+    out = tmp / "dome.mkv"
+    ffmpeg("-rtsp_transport", "tcp", "-ca_file", a.rootfile, "-i", f"rtsps://{HOST}:{a.ports['rtsps']}/live/dome?token={a.token('dome')}", "-t", 3, "-c", "copy", out).wait(timeout=20)
+    bad = subprocess.run([FFMPEG, "-v", "error", "-i", str(out), "-f", "null", "-"], env=ENV, capture_output=True, text=True).stderr
+    verified = subprocess.run([program, "--verify", str(out), "--root", str(a.rootfile)], env=ENV, capture_output=True, text=True).stdout
+    check(out.exists() and not bad and "valid" in verified.lower(), f"packets in the wrong order do no harm: {bad[:200]} {verified.strip()[-80:]}")
+
+    # ---- moving
+    control = a.token(name="Guard", control=True)
+    state = lambda id: a.ask("GET", f"/control/{id}", token=control)[1]["control"]
+    go = lambda id, **command: a.ask("POST", f"/control/{id}", command, control)
+    ready = until(lambda: (state("dome")["ptz"] or {}).get("presets"))
+    check([p["name"] for p in ready or []] == ["大门", "Car park"] and state("park")["ptz"] is None, f"saved positions: {ready}, and a fixed camera cannot be moved")
+    check(go("dome", action="move", x=1, y=0, zoom=0)[0] == 200 and dome.moves[-1][1:] == (dome.id, 0x01, 255, 0, 0), f"to the right: {dome.moves[-1:]}")
+    go("dome", action="move", x=-0.5, y=0.2, zoom=-1)
+    begun = dome.moves[-1][0]
+    check(dome.moves[-1][2:] == (0x02 | 0x08 | 0x20, 128, 51, 0xF0), f"left, up and away: {dome.moves[-1:]}")
+    until(lambda: dome.moves[-1][2] == 0, 5)
+    check(dome.moves[-1][2:] == (0, 0, 0, 0) and 2 < dome.moves[-1][0] - begun < 3.2, "it stops when nobody goes on")
+    go("dome", action="goto", preset="7")
+    check(dome.moves[-1][2:] == (0x82, 0, 7, 0), "to a saved position")
+    go("dome", action="save", name="New")
+    check(dome.moves[-1][2:] == (0x81, 0, 2, 0) and "Preset 2" in [p["name"] for p in state("dome")["ptz"]["presets"]], "a new one gets a free number")
+
+    # ---- alarms
+    check(until(lambda: "Alarm" in dome.subscribed), "the relay subscribes to alarms")
+    last = state("dome")["last_event"]
+    dome.alarm(dome.id, 5, 2, "区域 1")
+    dome.alarm(dome.id, 5, 2, "区域 1")
+    recorder.alarm(park, 2, 1)
+    news = a.ask("GET", f"/control/dome?after={last}&wait=5", token=control)[1]["events"]
+    other = until(lambda: a.ask("GET", "/control/park", token=control)[1]["control"]["last_event"])
+    check([(e["kind"], e["text"]) for e in news] == [("motion", "Motion: 区域 1")] and other == 1 and state("yard")["last_event"] == 0, f"alarms: {news}")
+    check(until(lambda: any(m.xml("CmdType") == "Alarm" and "OK" in m.xml("Result") for m in dome.log)), "and are confirmed")
+
+    # ---- speaking
+    status, j = a.ask("POST", "/control/dome/talk", {}, control)
+    if check(status == 201, f"speaking: {j}"):
+        start = time.monotonic()
+        for i in range(20):
+            a.ask("POST", f"/control/dome/talk/{j['session']}", simulated.alaw_tone(0.1, at=i * 800), control, "audio/PCMA")
+            time.sleep(max(0, start + (i + 1) / 10 - time.monotonic()))
+        a.ask("DELETE", f"/control/dome/talk/{j['session']}", token=control)
+        time.sleep(0.6)
+        expected = simulated.alaw_tone(2)
+        same = sum(abs(simulated.alaw(x) - simulated.alaw(y)) < 600 for x, y in zip(dome.heard[320:], expected[320:]))
+        check(14000 < len(dome.heard) < 16400 and same > 0.95 * (len(dome.heard) - 400), f"the camera hears {len(dome.heard) / 8000:.2f} s, {same} of {len(dome.heard) - 320} values as they were")
+    recorder.deaf = True
+    status, j = a.ask("POST", "/control/yard/talk", {}, control)
+    check(status == 409 and "loudspeaker" in j["error"], f"a camera without a loudspeaker: {j}")
+
+    # ---- interruptions
+    calls = len(dome.invites)
+    dome.hang_up()
+    check(until(lambda: len(dome.invites) > calls and a.cameras()["dome"]["state"] == "live", 15), "after the camera has ended the call it is called again")
+    shaky.register(0)
+    shaky.silence()
+    check(until(lambda: "not reachable" in a.cameras()["shaky"]["error"], 20), f"a camera that signs off: {a.cameras()['shaky']['error']}")
+    shaky.register()
+    a.wait(["shaky"])
+    a.process.terminate()
+    code = a.process.wait(timeout=20)
+    check(code == 0 or os.name == "nt", f"the relay stops cleanly ({code})")
+    check(os.name == "nt" or until(lambda: not dome.calls and not recorder.calls, 3), "and ends its calls")
+    a.start()
+    a.wait(["dome"], 20)
+    check(sum(m.method == "REGISTER" for m in dome.log) == 0, "after a restart it still knows the camera")
+    files = (a.dir / "settings.json").read_text() + (tmp / "a.log").read_text(errors="replace")
+    check(password not in files, "the password is not in files and logs")
+
+
+def platforms():
+    b = Relay("b", gb28181={"enabled": True, "id": "34020000002000000009", "media_port": udp_block(40)})
+    b.add("feed", push_input("feed"), {"encrypt": False, "sign": "off", "require_token": False})
+    b.add("secret", push_input("secret"), {"encrypt": True})
+    rtsp_camera(b, "feed", "h264")
+    rtsp_camera(b, "secret", "h264", "s")
+    b.wait(["feed", "secret"])
+    speaker = simulated.TalkingCamera(b.ports["rtsp"])
+    onvif = simulated.OnvifCamera("Dome", "", True)
+    login = f"{simulated.USER}:{simulated.PASSWORD.replace(':', '%3A')}@127.0.0.1"
+    b.add("dome", {"type": "pull", "url": f"rtsp://{login}:{speaker.port}/live/feed"}, {"encrypt": False}, name="圆顶 Dome", control={"url": f"127.0.0.1:{onvif.port}"})
+    b.wait(["dome"])
+    until(lambda: b.cameras()["dome"]["control"]["ptz"] and b.cameras()["dome"]["control"]["talk"])
+    trusted, watching, strict = gb.Platform("11000000002000000001", "p1 secret"), gb.Platform("12000000002000000002", "p2 secret", "SM3"), gb.Platform("13000000002000000003", "p3 secret")
+    link = lambda p, device, password, **more: {"host": "127.0.0.1", "port": p.port, "server_id": p.id, "device_id": device, "password": password, "channels": [{"camera": c} for c in ("feed", "secret", "dome")], **more}
+    device = "34020000001180000009"
+    settings = b.api("GET", "/api/settings")
+    settings["gb28181"]["platforms"] = [link(trusted, device, "p1 secret", control=True), link(watching, device, "p2 secret", transport="tcp"), link(strict, device, "not this")]
+    b.api("PUT", "/api/settings", settings)
+    check(until(lambda: trusted.devices and watching.devices and trusted.keepalives and watching.keepalives), "the relay registers with two platforms, over UDP with MD5 and over TCP with SM3")
+    links = {l["name"]: l for l in b.api("GET", "/api/status")["gb28181"]["platforms"]}
+    check(strict.failures == 1 and [l["state"] for l in b.api("GET", "/api/status")["gb28181"]["platforms"]] == ["registered", "registered", "connecting"] and "password" in b.api("GET", "/api/status")["gb28181"]["platforms"][2]["error"], f"one refuses the password, and is not asked again and again: {strict.failures}")
+    listed = {}
+    for m in trusted.query(device, "Catalog", want=3):
+        listed[re.findall(r"<Item>\s*<DeviceID>(\d+)", m.text())[0]] = (m.xml("Name"), m.xml("Status"), m.xml("PTZType"))
+    ids = {n: id for id, (n, _, _) in listed.items()}
+    check(sorted(listed.values()) == sorted([("feed", "ON", "3"), ("secret", "OFF", "3"), ("圆顶 Dome", "ON", "1")]), f"the cameras of the relay: {listed}")
+    check(trusted.query(device, "DeviceInfo")[0].xml("Result") == "OK" and watching.query(device, "DeviceStatus")[0].xml("Online") == "ONLINE" and trusted.query(device, "RecordInfo", ids["feed"])[0].xml("SumNum") == "0", "answers about the device")
+
+    def video(platform, way):
+        status, data, whole = platform.play(device, ids["feed"], way, 4)
+        parts, types = gb.unpack(data)
+        times = [t for id, t, _ in parts if id == 0xE0 and t is not None]
+        raw = tmp / f"{platform.id}-{way}.h264"
+        raw.write_bytes(b"".join(d for id, _, d in parts if id == 0xE0))
+        p = subprocess.run([FFMPEG, "-v", "info", "-f", "h264", "-i", str(raw), "-f", "null", "-"], env=ENV, capture_output=True, text=True).stderr
+        frames = int((re.findall(r"frame= *(\d+)", p) or ["0"])[-1])
+        sound = b"".join(d for id, _, d in parts if id == 0xC0)
+        steady = all(2000 < y - x < 6000 for x, y in zip(times, times[1:]))
+        check(status == 200 and whole and types == {0xE0: 0x1B, 0xC0: 0x90} and frames >= 90 and steady and len(sound) > 24000 and "error" not in p.lower(), f"{way} to platform {platform.id[:2]}: {frames} pictures, {len(sound) / 8000:.1f} s of sound, {types}")
+    together(*(lambda p=p, way=way: video(p, way) for p in (trusted, watching) for way in ("udp", "tcp", "tcp-active")))
+    check(trusted.play(device, ids["secret"], "udp", 1)[0] == 404, "an encrypted camera is refused, because GB/T 28181 is not encrypted")
+    check(trusted.play(device, ids["feed"], "udp", 1, "Playback")[0] == 488, "there are no recordings")
+
+    # ---- control by the platform
+    order = lambda p, *code: p.query(device, "DeviceControl", ids["圆顶 Dome"], f"<PTZCmd>{bytes([*code, sum(code) & 255]).hex().upper()}</PTZCmd>\r\n", "Control", 0)
+    order(watching, 0xA5, 0x0F, 1, 0x01, 128, 0, 0)
+    time.sleep(1)
+    check(not onvif.moves, "a platform without the right cannot move the camera")
+    order(trusted, 0xA5, 0x0F, 1, 0x0A, 255, 51, 0)
+    until(lambda: onvif.moves)
+    check(onvif.moves and onvif.moves[-1][1:] == ("ContinuousMove", [-1.0, 0.2, 0.0]), f"the other one can: {onvif.moves[-1:]}")
+    order(trusted, 0xA5, 0x0F, 1, 0, 0, 0, 0)
+    until(lambda: onvif.moves[-1][1] == "Stop")
+    order(trusted, 0xA5, 0x0F, 1, 0x82, 0, 2, 0)
+    until(lambda: onvif.moves[-1][1] == "GotoPreset")
+    check([m[1] for m in onvif.moves] == ["ContinuousMove", "Stop", "GotoPreset"], f"until it says stop, and to a position: {[m[1:] for m in onvif.moves]}")
+    answer = trusted.query(device, "PresetQuery", ids["圆顶 Dome"])[0].text()
+    check(re.findall(r"<PresetID>(\d+)</PresetID>\s*<PresetName>(.*?)</", answer) == [("1", "Gate"), ("2", "Car park")], "the platform gets the saved positions")
+    a2 = watching.ask("SUBSCRIBE", watching.devices[device], device, headers=[("Event", "presence"), ("Expires", 600), ("Content-Type", gb.TYPE)], body=gb.xml("Query", "Alarm", 3, device).encode())
+    a3 = watching.ask("SUBSCRIBE", watching.devices[device], device, headers=[("Event", "Catalog"), ("Expires", 600), ("Content-Type", gb.TYPE)], body=gb.xml("Query", "Catalog", 4, device).encode())
+    onvif.report("RuleEngine/LineDetector/Crossed", {"ObjectId": "15"}, {"Rule": "Fence"})
+    until(lambda: trusted.alarms and watching.alarms)
+    check(a2.status == a3.status == 200 and trusted.alarms == [("MESSAGE", ids["圆顶 Dome"], "5", "5", "Line crossed (Fence)")] and watching.alarms == [("NOTIFY", ids["圆顶 Dome"], "5", "5", "Line crossed (Fence)")], f"alarms go to both: {trusted.alarms} {watching.alarms}")
+    check(watching.say(device, ids["圆顶 Dome"], 0) == "ERROR" and trusted.say(device, ids["圆顶 Dome"], 2) == "OK", "only one may speak")
+    until(lambda: speaker.ended, 5)
+    length, share, pause = speaker.tone()
+    check(1.5 < length < 2.1 and share > 0.9 and pause < 0.25, f"the camera hears {length:.2f} s of it, {share * 100:.0f} % the tone")
+    camera = b.api("GET", "/api/cameras/feed")
+    camera["security"]["encrypt"] = True
+    b.api("PUT", "/api/cameras/feed", camera)
+    check(until(lambda: (ids["feed"] in [c[1][:0] or c[0] for c in watching.changes]) or any("OFF" in e for _, e in watching.changes)), f"a change is reported: {watching.changes}")
+    check(trusted.play(device, ids["feed"], "udp", 1)[0] == 404, "a camera that is encrypted now is not sent any more")
+    b.process.terminate()
+    b.process.wait(timeout=20)
+    check(os.name == "nt" or (not trusted.devices and not watching.devices), "the relay signs off when it ends")
+
+
 def ui():
     a = Relay("a")
     test = str(Path(program).with_name("relay_ui_test" + EXE))
@@ -1097,6 +1380,8 @@ def ui():
     (fresh / "settings.json").write_text(json.dumps({"server": {"name": "fresh", "bind": "127.0.0.1", "ports": free_ports(), "discovery": False}}))
     first = subprocess.Popen([test, "--first-start"], env=dict(env, CAMERA_RELAYER_DATA=str(fresh)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     processes.append(first)
+    listed = threading.Thread(target=lambda: ui_sources(test, env))
+    listed.start()
     feed = Relay("feed")
     feed.add("feed", push_input("feed"), {"encrypt": False, "sign": "off", "require_token": False})
     rtsp_camera(feed, "feed", "h264")
@@ -1133,11 +1418,34 @@ def ui():
             check(False, line[6:])
     check(first.returncode == 0, "first start")
     check(a.process.wait(timeout=10) == 0, "the relay was stopped by the interface")
+    listed.join()
+
+
+def ui_sources(test, env):
+    """Another window at the same time"""
+    ndi = tmp / "ndi"
+    ndi.mkdir()
+    relay = Relay("listed", env={"CAMERA_RELAYER_TEST_DEVICE": "1", "CAMERA_RELAYER_NDI": str(Path(program).with_name("fake_ndi" + (".dll" if os.name == "nt" else ".so"))), "FAKE_NDI_DIR": str(ndi)}, gb28181={"media_port": udp_block(40)})
+    city = gb.Platform("11000000002000000001", "city secret")
+    p = subprocess.Popen([test, "--sources", f"http://127.0.0.1:{relay.ports['http']}", "test password", str(tmp)], env=dict(env, PLATFORM_PORT=str(city.port)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    processes.append(p)
+    for line in p.stdout:
+        line = line.rstrip()
+        if line.startswith("REGISTER"):
+            password = relay.api("GET", "/api/settings")["gb28181"]["password"]
+            recorder = gb.Camera("34020000001180000300", ("34020000002000000001", relay.ports["sip"]), password, elementary("h264"), channels={"34020000001320000301": "大门 Gate", "34020000001320000302": "Yard"})
+            recorder.register()
+        elif line.startswith("FAIL"):
+            check(False, line[6:].strip())
+        else:
+            print(line, flush=True)
+    check(p.wait() == 0, "the window for listed sources ends normally")
+    check([d for d in city.devices] == ["34020000001180000009"], "the platform knows the relay")
 
 
 started = time.time()
 try:
-    {"chain": chain, "players": players, "inputs": inputs, "cameras": cameras, "webrtc": webrtc, "control": control, "vms": vms, "ui": ui}[group]()
+    {"chain": chain, "players": players, "inputs": inputs, "cameras": cameras, "webrtc": webrtc, "control": control, "vms": vms, "gb28181": gb28181, "platforms": platforms, "local": local, "ui": ui}[group]()
 except Exception as e:
     import traceback
     traceback.print_exc()

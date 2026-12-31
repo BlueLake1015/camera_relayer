@@ -34,6 +34,7 @@ static std::string digest(const EVP_MD* md, std::string_view data) {
 std::string md5(std::string_view d) { return digest(EVP_md5(), d); }
 std::string sha1(std::string_view d) { return digest(EVP_sha1(), d); }
 std::string sha256(std::string_view d) { return digest(EVP_sha256(), d); }
+std::string sm3(std::string_view d) { return digest(EVP_sm3(), d); }
 
 static std::string hmac(const EVP_MD* md, std::string_view key, std::string_view data) {
   unsigned char out[EVP_MAX_MD_SIZE];

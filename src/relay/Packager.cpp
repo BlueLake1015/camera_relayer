@@ -146,6 +146,7 @@ bool Packager::openDash(const KeyEpochPtr& epoch, bool contiguous) {
 
 void Packager::handleStart(const StreamInfoPtr& info) {
   info_ = info;
+  held_.reset();
   segmentUs_ = lastUs_ = AV_NOPTS_VALUE;
   discontinuity_ = !segments_.empty();
   restart_ = true;
@@ -177,8 +178,9 @@ void Packager::handlePacket(const PacketPtr& in) {
   const int64_t second = av_rescale_q(1000000, kUs, in->timeBase());
   moved->pts += second;
   if (moved->dts != AV_NOPTS_VALUE) moved->dts += second;
-  const PacketPtr pkt = Packet::make(moved, in->track(), in->timeBase(), in->type());
+  const auto pkt = Packet::make(moved, in->track(), in->timeBase(), in->type());
   av_packet_free(&moved);
+  if (pkt->isVideo() && held_) release(pkt->dts() - held_->dts());
   const int64_t us = av_rescale_q(pkt->pts(), pkt->timeBase(), kUs);
   const bool canCut = info_->hasVideo() ? pkt->isVideo() && pkt->isKey() : true;
   if (segmentUs_ == AV_NOPTS_VALUE) {
@@ -191,14 +193,26 @@ void Packager::handlePacket(const PacketPtr& in) {
     LOGW("package", "[{}] no keyframe for 60 s", name_);
     segmentUs_ = AV_NOPTS_VALUE;
     restart_ = true;
+    held_.reset();
     return;
   }
   if (!info_) return;
   lastUs_ = us;
   if (auto& start = trackStart_[pkt->track()]; start == AV_NOPTS_VALUE) start = us;
-  if (options_.hls) hls_.mux.write(*pkt);
+  if (pkt->isVideo()) held_ = pkt;
+  else write(*pkt);
+}
+
+void Packager::write(const Packet& p) {
+  if (options_.hls) hls_.mux.write(p);
   if (options_.dash)
-    for (auto& d : dash_) d->mux.write(*pkt);  // each takes only its track
+    for (auto& d : dash_) d->mux.write(p);  // each takes only its track
+}
+
+void Packager::release(int64_t duration) {
+  if (duration > 0) held_->mutableAv()->duration = duration;
+  if (info_) write(*held_);
+  held_.reset();
 }
 
 void Packager::endSegment(int64_t endUs) {
@@ -248,6 +262,7 @@ void Packager::endSegment(int64_t endUs) {
 }
 
 void Packager::handleEnd() {
+  if (held_) release(0);
   if (info_ && segmentUs_ != AV_NOPTS_VALUE && lastUs_ != AV_NOPTS_VALUE && lastUs_ > segmentUs_) endSegment(lastUs_ + 40000);
   segmentUs_ = AV_NOPTS_VALUE;
   restart_ = true;

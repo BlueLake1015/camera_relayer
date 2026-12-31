@@ -90,6 +90,8 @@ class Packager : public vss::hub::AsyncSink {
   bool openDash(const KeyEpochPtr& epoch, bool contiguous);
   void beginSegment(const vss::media::Packet& first);
   void endSegment(int64_t endUs);
+  void write(const vss::media::Packet& p);
+  void release(int64_t duration);  // writes held_
   std::string hlsPlaylist(const std::string& query) const;
   std::string dashManifest(const std::string& query, const std::string& base) const;
 
@@ -99,6 +101,8 @@ class Packager : public vss::hub::AsyncSink {
 
   // Used by the worker thread only.
   vss::media::StreamInfoPtr info_;
+  // The last picture. MP4 needs to know how long it is shown, which the next one tells.
+  std::shared_ptr<vss::media::Packet> held_;
   Output hls_;
   std::vector<std::unique_ptr<Output>> dash_;
   KeyEpochPtr epoch_;

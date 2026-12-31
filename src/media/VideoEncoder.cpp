@@ -2,12 +2,61 @@
 
 #include <algorithm>
 
+extern "C" {
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
+}
+
 #include "transcode/CodecUtil.h"
 
 namespace relay {
 
 using namespace vss::media;
 using namespace vss::transcode::detail;
+
+namespace {
+
+struct GraphDeleter {
+  void operator()(AVFilterGraph* g) const { avfilter_graph_free(&g); }
+};
+
+// Analog cameras send the odd and the even lines one after the other, which shows as combs at
+// everything that moves. This makes whole pictures of them.
+class Deinterlacer {
+ public:
+  // The picture to use instead of `f`, null if there is none yet.
+  AVFrame* push(AVFrame* f, AVRational tb) {
+    if (!graph_ && !open(*f, tb)) return f;
+    av_frame_unref(out_.get());
+    if (av_buffersrc_add_frame_flags(source_, f, AV_BUFFERSRC_FLAG_KEEP_REF) < 0) return f;
+    return av_buffersink_get_frame(sink_, out_.get()) >= 0 ? out_.get() : nullptr;
+  }
+
+ private:
+  bool open(const AVFrame& f, AVRational tb) {
+    if (failed_) return false;
+    failed_ = true;
+    std::unique_ptr<AVFilterGraph, GraphDeleter> g(avfilter_graph_alloc());
+    const auto args = std::format("video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect=1/1", f.width, f.height, f.format, tb.num, tb.den);
+    AVFilterContext* filter = nullptr;
+    if (avfilter_graph_create_filter(&source_, avfilter_get_by_name("buffer"), "in", args.c_str(), nullptr, g.get()) < 0 ||
+        avfilter_graph_create_filter(&filter, avfilter_get_by_name("bwdif"), "bwdif", "mode=send_frame:deint=interlaced", nullptr, g.get()) < 0 ||
+        avfilter_graph_create_filter(&sink_, avfilter_get_by_name("buffersink"), "out", nullptr, nullptr, g.get()) < 0 ||
+        avfilter_link(source_, 0, filter, 0) < 0 || avfilter_link(filter, 0, sink_, 0) < 0 || avfilter_graph_config(g.get(), nullptr) < 0) {
+      LOGW("video", "the half pictures of this camera cannot be put together");
+      return false;
+    }
+    graph_ = std::move(g);
+    return true;
+  }
+  std::unique_ptr<AVFilterGraph, GraphDeleter> graph_;
+  AVFilterContext *source_ = nullptr, *sink_ = nullptr;
+  FramePtr out_{av_frame_alloc()};
+  bool failed_ = false;
+};
+
+}  // namespace
 
 struct VideoEncoder::Impl {
   Track in;
@@ -19,6 +68,7 @@ struct VideoEncoder::Impl {
   int64_t lastPts = AV_NOPTS_VALUE;
   int width = 0, height = 0, format = -1;
   bool failed = false;
+  std::unique_ptr<Deinterlacer> halves;
 
   bool start(const AVFrame& f) {
     const AVCodec* codec = avcodec_find_encoder_by_name("libx264");
@@ -64,7 +114,9 @@ struct VideoEncoder::Impl {
     }
   }
 
-  void picture(const Emit& emit) {
+  void picture(AVFrame* frame, const Emit& emit) {
+    if (!halves && frame->flags & AV_FRAME_FLAG_INTERLACED) halves = std::make_unique<Deinterlacer>();
+    if (halves && !(frame = halves->push(frame, in.timeBase))) return;
     if (!enc && !start(*frame)) {
       failed = true;
       return;
@@ -84,7 +136,7 @@ struct VideoEncoder::Impl {
     }
     if (!sws || av_frame_make_writable(scaled.get()) < 0) return;
     sws_scale(sws.get(), frame->data, frame->linesize, 0, height, scaled->data, scaled->linesize);
-    int64_t pts = frame->best_effort_timestamp;
+    int64_t pts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
     if (pts == AV_NOPTS_VALUE) pts = lastPts == AV_NOPTS_VALUE ? 0 : lastPts + 1;
     if (lastPts != AV_NOPTS_VALUE && pts <= lastPts) return;
     scaled->pts = lastPts = pts;
@@ -107,7 +159,7 @@ void VideoEncoder::push(const AVPacket* pkt, const Emit& emit) {
   auto& d = *impl_;
   if (d.failed || avcodec_send_packet(d.dec.get(), pkt) < 0) return;
   while (!d.failed && avcodec_receive_frame(d.dec.get(), d.frame.get()) >= 0) {
-    d.picture(emit);
+    d.picture(d.frame.get(), emit);
     av_frame_unref(d.frame.get());
   }
   if (!pkt && d.enc) d.encode(nullptr, emit);

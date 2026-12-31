@@ -19,6 +19,7 @@
 
 #include "FindDialog.h"
 #include "Format.h"
+#include "SourcePages.h"
 
 bool confirmed(QWidget* parent, const QString& title, const QString& text, const QString& action) {
   QMessageBox box(QMessageBox::Warning, title, title, QMessageBox::NoButton, parent);
@@ -78,7 +79,7 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
     last = name.normalized(QString::NormalizationForm_D).toLower().replace(QRegularExpression("[^a-z0-9]+"), "-").remove(QRegularExpression("^-|-$")).left(40);
     idEdit_->setText(last);
   });
-  type_ = combo({{"pull", tr("The relay connects to the camera")}, {"push", tr("The camera sends to the relay")}, {"rtp", tr("RTP packets from the network")}, {"relay", tr("Another camera relayer")}},
+  type_ = combo({{"pull", tr("The relay connects to the camera")}, {"push", tr("The camera sends to the relay")}, {"device", tr("USB camera or capture card")}, {"gb28181", tr("GB/T 28181 camera or recorder")}, {"ndi", tr("NDI source")}, {"rtp", tr("RTP packets from the network")}, {"relay", tr("Another camera relayer")}},
                 in["type"].toString("pull"));
   type_->setObjectName("type");
   f->addRow(tr("&Name"), name_);
@@ -136,6 +137,12 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
     l->addRow(new QLabel(tr("Enter one of these addresses in the camera:")));
     l->addRow(cameraAddresses_);
   }
+  // In the order of the types
+  listed_ = {{"device", new DevicePage(api_, in)}, {"gb28181", new GbPage(api_, in, host_)}, {"ndi", new NdiPage(api_, in)}};
+  for (const char* type : {"device", "gb28181", "ndi"}) {
+    source_->addWidget(listed_[type]);
+    connect(listed_[type], &SourcePage::named, this, &CameraDialog::suggest);
+  }
   {
     auto* l = sourcePage();  // rtp
     sdp_ = new QPlainTextEdit(in["sdp"].toString());
@@ -174,6 +181,7 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
   }
   const auto showSource = [this] {
     source_->setCurrentIndex(type_->currentIndex());
+    if (auto* page = listed_.value(type_->currentData().toString())) page->loadOnce();
     // Only as high as the visible one.
     for (int i = 0; i < source_->count(); ++i)
       source_->widget(i)->setSizePolicy(QSizePolicy::Preferred, i == source_->currentIndex() ? QSizePolicy::Preferred : QSizePolicy::Ignored);
@@ -221,15 +229,17 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
   f->addRow(newHint(tr("Sound goes to the camera over its RTSP address. Whoever only has an access token needs one that allows control.")));
   otherControl_ = new QWidget;
   f = form(otherControl_);
-  f->addRow(newHint(tr("The other relay controls this camera. Its access token must allow that.")));
+  f->addRow(otherHint_ = newHint(QString()));
   cv->addWidget(ownControl_);
   cv->addWidget(otherControl_);
   cv->addStretch();
   tabs_->addTab(controlPage, tr("Control"));
   const auto whoControls = [this] {
-    const bool other = type_->currentData() == "relay";
-    ownControl_->setVisible(!other);
-    otherControl_->setVisible(other);
+    const auto type = type_->currentData().toString();
+    const bool other = type == "relay", inside = type == "gb28181";
+    ownControl_->setVisible(!other && !inside);
+    otherControl_->setVisible(other || inside);
+    otherHint_->setText(inside ? tr("This camera is moved and reports over GB/T 28181 as well. Nothing has to be set.") : tr("The other relay controls this camera. Its access token must allow that."));
   };
   connect(type_, &QComboBox::currentIndexChanged, this, whoControls);
   whoControls();
@@ -267,6 +277,10 @@ CameraDialog::CameraDialog(Api& api, const QJsonObject& camera, const QString& h
     outputs_.append({p, check(protocolText(p), out[QLatin1String(p)].toBool(true))});
     f->addRow(outputs_.last().second);
   }
+  outputs_.append({"ndi", check(tr("NDI, visible for everybody in the network"), out["ndi"].toBool(false))});
+  outputs_.last().second->setObjectName("outputNdi");
+  f->addRow(outputs_.last().second);
+  f->addRow("", newHint(tr("NDI has neither encryption nor access tokens, and the signature is lost. It is only possible for cameras without encryption, and needs the NDI library on the computer of the relay.")));
   segment_ = new QDoubleSpinBox;
   segment_->setMaximumWidth(220);
   segment_->setRange(0.5, 20);
@@ -340,10 +354,13 @@ void CameraDialog::find() {
   onvifUser_->setText(con["user"].toString());
   onvifPassword_->setText(con["password"].toString());
   profile_ = con["profile"].toString();
-  if (name_->text().trimmed().isEmpty()) {
-    name_->setText(d.name());
-    emit name_->textEdited(d.name());  // the id follows
-  }
+  suggest(d.name());
+}
+
+void CameraDialog::suggest(const QString& name) {
+  if (!name_->text().trimmed().isEmpty() || name.isEmpty()) return;
+  name_->setText(name);
+  emit name_->textEdited(name);  // the id follows
 }
 
 void CameraDialog::checkControl() {
@@ -403,13 +420,18 @@ QJsonObject CameraDialog::values() const {
   for (const auto& t : targets_)
     push.append(QJsonObject{{"id", t.id}, {"url", t.url->text().trimmed()}, {"passphrase", t.passphrase->text()}, {"stream_id", t.streamId->text()},
                             {"enabled", t.enabled->isChecked()}, {"verify_tls", t.verifyTls->isChecked()}});
+  QJsonObject input{{"type", type_->currentData().toString()}, {"url", (other ? relayUrl_ : url_)->text().trimmed()}, {"transport", transport_->currentData().toString()},
+                    {"verify_tls", (other ? relayVerifyTls_ : verifyTls_)->isChecked()}, {"publish_key", publishKey_->text()}, {"publish_passphrase", publishPassphrase_->text()},
+                    {"sdp", sdp_->toPlainText()}, {"camera", relayCamera_->text().trimmed()}, {"token", relayToken_->text().trimmed()}, {"protocol", protocol_->currentData().toString()},
+                    {"rtp_port", rtpPort_->value()}};
+  if (const auto* page = listed_.value(type_->currentData().toString())) {
+    const auto more = page->values();
+    for (auto i = more.begin(); i != more.end(); ++i) input[i.key()] = i.value();
+  }
   return {{"id", id()},
           {"name", name_->text().trimmed()},
           {"enabled", enabled_->isChecked()},
-          {"input", QJsonObject{{"type", type_->currentData().toString()}, {"url", (other ? relayUrl_ : url_)->text().trimmed()}, {"transport", transport_->currentData().toString()},
-                                {"verify_tls", (other ? relayVerifyTls_ : verifyTls_)->isChecked()}, {"publish_key", publishKey_->text()}, {"publish_passphrase", publishPassphrase_->text()},
-                                {"sdp", sdp_->toPlainText()}, {"camera", relayCamera_->text().trimmed()}, {"token", relayToken_->text().trimmed()}, {"protocol", protocol_->currentData().toString()},
-                                {"rtp_port", rtpPort_->value()}}},
+          {"input", input},
           {"security", QJsonObject{{"encrypt", encrypt_->isChecked()}, {"rotate_seconds", qRound(rotate_->value() * 60)}, {"sign", sign_->currentData().toString()},
                                    {"verify", verify_->currentData().toString()}, {"require_token", requireToken_->isChecked()}}},
           {"control", QJsonObject{{"url", onvifUrl_->text().trimmed()}, {"user", onvifUser_->text().trimmed()}, {"password", onvifPassword_->text()}, {"profile", profile_},

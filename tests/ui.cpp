@@ -29,6 +29,7 @@
 #include "Dialogs.h"
 #include "FindDialog.h"
 #include "MainWindow.h"
+#include "SourcePages.h"
 #include "Theme.h"
 #include "VideoView.h"
 
@@ -97,8 +98,117 @@ static int firstStart() {
   return failures ? 1 : 0;
 }
 
+// Sources that the relay lists: a device, NDI, a camera that registers. And a platform.
+static int listedSources(const QUrl& url, const QString& password, const QDir& pictures) {
+  MainWindow w;
+  w.resize(1280, 900);
+  w.show();
+  w.connectTo(url, password);
+  if (!check(until([&] { return w.connected(); }), "signed in")) return 1;
+  const auto dialog = [&](const QString& type) {
+    w.open("monitor");
+    click(&w, "Add camera");
+    CameraDialog* d = nullptr;
+    until([&] { return (d = w.findChild<CameraDialog*>()) != nullptr; });
+    auto* t = d->findChild<QComboBox*>("type");
+    t->setCurrentIndex(t->findData(type));
+    return d;
+  };
+  const auto save = [&](CameraDialog* d, const QString& id, const QString& format) {
+    QTest::qWait(100);
+    d->grab().save(pictures.filePath("source-" + id + ".png"));
+    QTest::mouseClick(d->findChild<QPushButton*>("save"), Qt::LeftButton);
+    check(until([&] { return w.relay().camera(id)["state"] == "live"; }, 20000), "'" + id + "' is live");
+    until([&] { return !w.findChild<CameraDialog*>(); });
+    check(until([&] { return shows(w.cameraPage(), format); }), "and shows " + format);
+  };
+  const auto pick = [](QComboBox* c, int i) {
+    c->setCurrentIndex(i);
+    emit c->activated(i);
+  };
+
+  auto* d = dialog("device");
+  auto* device = d->findChild<QComboBox*>("device");
+  until([&] { return device->count() > 0 && device->currentText() == "Test picture"; });
+  check(d->id() == "test-picture", "the device is found and gives the name: " + d->id());
+  auto* size = d->findChild<QComboBox*>("deviceSize");
+  check(size->count() == 3 && size->itemText(2) == "640 × 480", "sizes to choose from");
+  size->setCurrentIndex(2);
+  for (auto* c : d->findChildren<QCheckBox*>())
+    if (c->text().contains("ncrypt everything")) c->setChecked(false);
+  d->findChild<QCheckBox*>("outputNdi")->setChecked(true);
+  save(d, "test-picture", "Uncompressed 640×480");
+
+  d = dialog("ndi");
+  auto* source = d->findChild<QComboBox*>("ndiSource");
+  check(until([&] { return source->count() == 1; }), "the NDI source is found");
+  pick(source, 0);
+  check(d->id() == "test-picture" && source->currentText() == "TESTER (Test picture)", "and chosen: " + source->currentText());
+  d->findChild<QLineEdit*>("id")->setText("ndi");
+  save(d, "ndi", "Uncompressed 640×480");
+
+  d = dialog("gb28181");
+  auto* on = d->findChild<QPushButton*>("gbOn");
+  check(until([&] { return on->isVisibleTo(d) && shows(d, "switched off"); }), "GB/T 28181 is switched off at first");
+  QTest::mouseClick(on, Qt::LeftButton);
+  check(until([&] { return shows(d, "server id 34020000002000000001, domain 3402000000"); }, 25000), "then the dialog says what to enter in the camera");
+  std::cout << "REGISTER" << std::endl;
+  auto* camera = d->findChild<QComboBox*>("gbCamera");
+  check(until([&] {
+    if (!camera->count()) click(d, "Refresh");
+    QTest::qWait(300);
+    return camera->count() == 2;
+  }, 20000), "two cameras of a recorder have registered");
+  for (int i = 0; i < camera->count(); ++i)
+    if (camera->itemText(i).startsWith("大门 Gate – 127.0.0.1")) pick(camera, i);
+  check(d->findChild<QLineEdit*>("gbDevice")->text() == "34020000001180000300" && d->findChild<QLineEdit*>("gbChannel")->text() == "34020000001320000301" && d->id() == "gate", "ids and name are filled in: " + d->id());
+  save(d, "gate", "H.264 640×360");
+
+  // ---- a platform
+  w.open("settings");
+  auto* settings = w.findChildren<SettingsPage*>().first();
+  auto* list = settings->findChild<QListWidget*>("platforms");
+  check(until([&] { return settings->findChild<QCheckBox*>("gbEnabled")->isChecked(); }), "the settings show that it is on");
+  QTest::mouseClick(settings->findChild<QPushButton*>("addPlatform"), Qt::LeftButton);
+  PlatformDialog* p = nullptr;
+  if (!check(until([&] { return (p = settings->findChild<PlatformDialog*>()) != nullptr; }), "dialog for a platform")) return 1;
+  p->findChild<QLineEdit*>("platform_name")->setText("City");
+  p->findChild<QLineEdit*>("platform_host")->setText("127.0.0.1");
+  p->findChild<QSpinBox*>("platform_port")->setValue(qEnvironmentVariableIntValue("PLATFORM_PORT"));
+  p->findChild<QLineEdit*>("platform_server_id")->setText("11000000002000000001");
+  p->findChild<QLineEdit*>("platform_device_id")->setText("34020000001180000009");
+  p->findChild<QLineEdit*>("platform_password")->setText("city secret");
+  auto* table = p->findChild<QTableWidget*>("platformCameras");
+  check(table->rowCount() == 3, "it lists the cameras");
+  for (int r = 0; r < table->rowCount(); ++r)
+    if (table->item(r, 0)->text() == "Test picture") table->item(r, 0)->setCheckState(Qt::Checked);
+  QTest::qWait(100);
+  p->grab().save(pictures.filePath("platform.png"));
+  QTest::mouseClick(p->findChild<QPushButton*>("platformUse"), Qt::LeftButton);
+  check(until([&] { return list->count() == 1 && list->item(0)->text().endsWith("not saved yet"); }), "it is in the list");
+  if (auto* area = settings->findChild<QScrollArea*>()) area->verticalScrollBar()->setValue(area->verticalScrollBar()->maximum() / 2);
+  click(settings, "Save settings");
+  until([&] { return list->count() == 1 && list->item(0)->text().endsWith(": registered"); }, 15000);
+  check(list->item(0)->text().endsWith(": registered"), "the relay has registered: " + list->item(0)->text());
+  check(w.relay().camera("gate")["state"] == "live", "without interrupting the camera that has registered here");
+  QTest::qWait(100);
+  w.grab().save(pictures.filePath("settings-gb28181.png"));
+  w.open("monitor");
+  QTest::qWait(1500);
+  w.grab().save(pictures.filePath("monitor-sources.png"));
+  check(shows(&w, "3 of 3"), "all cameras are live");
+  return failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   QApplication app(argc, argv);
+  if (argc == 5 && QByteArray(argv[1]) == "--sources") {
+    QCoreApplication::setOrganizationName("camera-relayer-test");
+    QCoreApplication::setApplicationName(QStringLiteral("ui-%1").arg(QCoreApplication::applicationPid()));
+    vss::log::init(vss::log::Level::Warn);
+    Theme::apply(app, Theme::Mode::Light);
+    return listedSources(QUrl(argv[2]), argv[3], QDir(argv[4]));
+  }
   if (argc == 2 && QByteArray(argv[1]) == "--first-start") {
     QCoreApplication::setOrganizationName("camera-relayer-test");
     QCoreApplication::setApplicationName(QStringLiteral("ui-%1").arg(QCoreApplication::applicationPid()));

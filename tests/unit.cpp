@@ -1,14 +1,22 @@
 // Unit tests: unit <folder for temporary files> [H.264 or H.265 clips ...]
 #include <cstdio>
+#include <cmath>
+#include <cstring>
 #include <deque>
+#include <future>
 #include <iostream>
 #include <set>
 #include <thread>
 
 #include <openssl/ssl.h>
 
+#include "capture/Devices.h"
+#include "capture/LivePublisher.h"
 #include "control/Soap.h"
 #include "core/Digest.h"
+#include "gb28181/Media.h"
+#include "gb28181/Sip.h"
+#include "gb28181/Text.h"
 #include "media/Ffmpeg.h"
 #include "net/Socket.h"
 #include "onvif/Announcer.h"
@@ -601,6 +609,251 @@ static void signatures(const fs::path& dir, const std::string& file) {
   CHECK(verify(c, stripped, id.rootPem())["state"] == "unsigned");
 }
 
+// ---------------------------------------------------------------- devices of this computer
+
+static void deviceModes() {
+  using capture::Mode;
+  const std::vector<Mode> webcam = {{"yuyv422", 640, 480, {30, 15}}, {"yuyv422", 1280, 720, {10}}, {"yuyv422", 1920, 1080, {5}}, {"mjpeg", 640, 480, {60, 30}}, {"mjpeg", 1280, 720, {30}},
+                                    {"mjpeg", 1920, 1080, {30, 15}}, {"mjpeg", 3840, 2160, {30}}, {"h264", 1920, 1080, {30}}};
+  const auto is = [](const std::optional<Mode>& m, const char* format, int width, double fps) { return m && m->format == format && m->width == width && (fps ? m->fps == std::vector<double>{fps} : m->fps.empty()); };
+  CHECK(is(capture::choose(webcam, {}), "mjpeg", 1920, 30));  // not 5 pictures per second, not the poor H.264, not 4K
+  CHECK(is(capture::choose(webcam, {.width = 640, .height = 480}), "yuyv422", 640, 30));
+  CHECK(is(capture::choose(webcam, {.width = 640, .height = 480, .fps = 60}), "mjpeg", 640, 60));
+  CHECK(is(capture::choose(webcam, {.width = 1280, .height = 720, .format = "yuyv422"}), "yuyv422", 1280, 10));
+  CHECK(is(capture::choose(webcam, {.width = 3840, .height = 2160}), "mjpeg", 3840, 30));
+  CHECK(is(capture::choose(webcam, {.fps = 15}), "mjpeg", 1920, 15));
+  CHECK(is(capture::choose(webcam, {.format = "h264"}), "h264", 1920, 30));
+  CHECK(!capture::choose(webcam, {.width = 800, .height = 600}) && !capture::choose(webcam, {.format = "nv12"}) && !capture::choose({}, {}));
+  CHECK(is(capture::choose({{"uyvy422", 1280, 720, {}}}, {}), "uyvy422", 1280, 0));  // the device does not say how fast it is
+}
+
+static void arrivalClock() {
+  capture::ArrivalClock clock;
+  uint32_t random = 1;
+  int64_t last = 0, most = 0, least = INT64_MAX;
+  for (int i = 0; i < 25 * 600; ++i) {  // ten minutes, with a clock that is 0.02 % too fast
+    random = random * 1103515245 + 12345;
+    const int64_t sent = 5000000 + i * int64_t{40000}, device = 777 + i * int64_t{40008}, arrived = sent + 2000 + random / 65536 % 30000;
+    const int64_t t = clock.at(device, arrived);
+    CHECK(t <= arrived);
+    if (i > 250) {
+      most = std::max(most, t - last), least = std::min(least, t - last);
+      CHECK(std::llabs(t - sent) < 40000);
+    }
+    last = t;
+  }
+  CHECK(most < 41500 && least > 38500);  // although they arrive up to 30 ms late
+  CHECK(std::llabs(clock.at(5, 9000000000) - 9000000000) < 1000);  // the device has started again
+}
+
+// A bar that moves between the two halves of a picture must not become a comb.
+static double comb(bool interlaced) {
+  vss::media::Track t;
+  t.type = AVMEDIA_TYPE_VIDEO;
+  t.par = vss::media::copyCodecPar(nullptr);
+  t.par->codec_type = AVMEDIA_TYPE_VIDEO;
+  t.par->codec_id = AV_CODEC_ID_RAWVIDEO;
+  t.par->format = AV_PIX_FMT_YUV420P;
+  t.par->width = 320, t.par->height = 240;
+  t.par->field_order = interlaced ? AV_FIELD_TT : AV_FIELD_PROGRESSIVE;
+  t.timeBase = {1, 25};
+  t.frameRate = {25, 1};
+  VideoEncoder encoder;
+  std::string err;
+  CHECK(encoder.open(t, &err));
+  AVCodecContext* decoder = nullptr;
+  AVFrame* frame = av_frame_alloc();
+  double difference = 0;
+  int pictures = 0;
+  const auto look = [&](const AVPacket& p, AVRational) {
+    if (!decoder) {
+      const auto* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+      decoder = avcodec_alloc_context3(codec);
+      avcodec_parameters_to_context(decoder, encoder.codecPar().get());
+      decoder->thread_count = 1;
+      avcodec_open2(decoder, codec, nullptr);
+    }
+    avcodec_send_packet(decoder, &p);
+    while (avcodec_receive_frame(decoder, frame) >= 0) {
+      ++pictures;
+      for (int y = 100; y < 140; ++y)
+        for (int x = 0; x < 320; ++x) difference += std::abs(frame->data[0][y * frame->linesize[0] + x] - frame->data[0][(y + 1) * frame->linesize[0] + x]);
+    }
+  };
+  for (int i = 0; i < 20; ++i) {
+    AVPacket* p = av_packet_alloc();
+    av_new_packet(p, 320 * 240 * 3 / 2);
+    std::memset(p->data, 128, static_cast<size_t>(p->size));
+    for (int y = 0; y < 240; ++y)
+      for (int x = 0; x < 320; ++x) p->data[y * 320 + x] = std::abs(x - 60 - i * 8 - (y & 1) * 4) < 8 ? 220 : 40;
+    p->pts = p->dts = i;
+    p->flags = AV_PKT_FLAG_KEY;
+    encoder.push(p, look);
+    av_packet_free(&p);
+  }
+  avcodec_free_context(&decoder);
+  av_frame_free(&frame);
+  CHECK(pictures >= 18);
+  return difference / pictures;
+}
+
+static void halfPictures() {
+  const double with = comb(true), without = comb(false);
+  std::cout << "  lines beside each other differ by " << with << " instead of " << without << std::endl;
+  CHECK(with < without * 0.25);
+}
+
+// ---------------------------------------------------------------- GB/T 28181
+
+static void gbTexts() {
+  using namespace gb;
+  CHECK(util::plainText(" a\r\nb\t\x7f ") == "a  b" && util::plainText("大门", 5) == "大" && util::plainText("\xC0\x80 \xED\xA0\x80 \xF5 x") == "?? ??? ? x" && util::plainText("😀é") == "😀é" && util::plainText(std::string(300, 'x')).size() == 100);
+  CHECK(json(util::plainText(crypto::randomBytes(2000), 5000)).dump().size() > 100);  // does not throw
+  CHECK(crypto::hex(crypto::sm3("abc")) == "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0");  // GB/T 32905
+  CHECK(fromUtf8("大门 1") == "\xB4\xF3\xC3\xC5 1" && toUtf8("\xB4\xF3\xC3\xC5 1") == "大门 1" && toUtf8("大门") == "大门" && fromUtf8("plain") == "plain");
+  CHECK(toUtf8("\xFF\xFE broken").find("broken") != std::string::npos);
+  const auto x = readXml("<?xml version=\"1.0\" encoding=\"GB2312\"?>\r\n<Response><CmdType>Catalog</CmdType><SumNum>1</SumNum><DeviceList Num=\"1\"><Item><Name>\xB4\xF3\xC3\xC5 &amp; Hof</Name></Item></DeviceList></Response>");
+  CHECK(x && x->name == "Response" && x->path({"Name"}) == "大门 & Hof");
+  CHECK(!readXml("<!DOCTYPE a [<!ENTITY b \"c\">]><a>&b;</a>") && !readXml("") && !readXml("<a><b></a>"));
+  CHECK(readXml(writeXml("Query", "Catalog", 7, "34020000001320000001", element("Name", "<大门>")))->path({"Name"}) == "<大门>");
+
+  CHECK(moveCode(0, 0, 0) == "A50F0100000000B5");
+  CHECK(moveCode(1, 0, 0) == "A50F0101FF0000B5" && moveCode(-1, 1, 0) == "A50F010AFFFF00BD" && moveCode(0, 0, 0.0001) == "A50F0110000010D5");
+  const auto standard = readPtz("A50F4D1000001021");  // the example in the standard: closer, slowly
+  CHECK(standard && standard->kind == PtzOrder::Kind::Move && standard->zoom > 0 && standard->zoom < 0.1 && standard->x == 0);
+  CHECK(!readPtz("A50F4D1000001022") && !readPtz("A50F") && !readPtz("zz0F4D1000001021") && !readPtz("B50F4D1000001031"));
+  for (const double v : {-1.0, -0.5, 0.0, 0.25, 1.0}) {
+    const auto o = readPtz(moveCode(v, -v, v));
+    CHECK(o && std::abs(o->x - v) < 0.01 && std::abs(o->y + v) < 0.01 && std::abs(o->zoom - v) < 0.05);
+  }
+  const auto preset = readPtz(presetCode("save", 255));
+  CHECK(preset && preset->kind == PtzOrder::Kind::Save && preset->preset == 255 && readPtz(presetCode("goto", 1))->kind == PtzOrder::Kind::Goto && readPtz(presetCode("delete", 1))->kind == PtzOrder::Kind::Delete);
+
+  CHECK(gb::isCamera("34020000001320000001") && gb::isCamera("34020000001310000001") && !gb::isCamera("34020000001340000001") && !gb::isCamera("34020000002160000001") && !gb::isCamera("3402"));
+  for (const auto& [method, type, kind] : {std::tuple(5, 2, "motion"), std::tuple(5, 5, "line"), std::tuple(2, 1, "video"), std::tuple(2, 2, "tamper")}) {
+    const auto e = eventOf(*readXml(std::format("<Notify><AlarmMethod>{}</AlarmMethod><Info><AlarmType>{}</AlarmType></Info></Notify>", method, type)));
+    CHECK(e.kind == kind && alarmOf(e) == std::pair(method, type));
+  }
+  CHECK(eventOf(*readXml("<Notify><AlarmMethod>9</AlarmMethod></Notify>")).kind == "other");
+}
+
+static void gbSessions() {
+  using gb::Session;
+  const std::string head = "v=0\r\no=34020000001320000001 0 0 IN IP4 10.0.0.9\r\ns=Play\r\nc=IN IP4 10.0.0.9\r\nt=0 0\r\n";
+  auto s = Session::parse(head + "m=video 6000 TCP/RTP/AVP 98 96\r\na=rtpmap:96 PS/90000\r\na=rtpmap:98 H264/90000\r\na=setup:active\r\ny=0123456789\r\nf=v/2/5\r\n", false);
+  CHECK(s && s->tcp() && s->port == 6000 && s->address == "10.0.0.9" && s->payload == 96 && s->codec == "PS" && s->setup == "active" && s->ssrc == "0123456789");
+  s = Session::parse(head + "m=video 6000 RTP/AVP 98\r\na=rtpmap:98 H265/90000\r\n", false);
+  CHECK(s && !s->tcp() && s->codec == "H265" && s->payload == 98);
+  s = Session::parse(head + "m=video 6000 RTP/AVP 96\nm=audio 7000 RTP/AVP 8\nc=IN IP4 10.0.0.10\n", true);  // also with simple line ends
+  CHECK(s && s->audio && s->port == 7000 && s->codec == "PCMA" && s->address == "10.0.0.10");
+  CHECK(!Session::parse(head, false) && !Session::parse("", false) && !Session::parse(head + "m=video 70000 RTP/AVP 96\r\n", false) && !Session::parse(head + "m=video 6000 RTP/AVP\r\n", false));
+}
+
+static void gbPacks() {
+  using namespace gb;
+  PackWriter w;
+  w.start(AV_CODEC_ID_H264, true);
+  const std::string picture(70000, 'p'), sound(320, 's');
+  std::vector<std::string> packs;
+  const auto early = w.video(u8(picture), 3000, 86400, 86400, false);  // before the first keyframe: left out
+  for (int i = 0; i < 5; ++i) packs.push_back(w.video(u8(picture), i ? 5000 : picture.size(), 90000 + i * 3600, 90000 + i * 3600, !i));
+  packs.push_back(w.audio(u8(sound), sound.size(), 108000));
+  // Lost: a packet in the middle of the second pack, the end of the third, the beginning of the fifth
+  const auto bytes = std::make_shared<vss::media::ByteQueue>();
+  PackCollector c(bytes);
+  uint16_t number = 0;
+  bool lost = false;
+  for (size_t at = 0; at < early.size(); at += 1400) {
+    const auto p = rtp(96, at + 1400 >= early.size(), number++, 86400, 7, early.data() + at, std::min<size_t>(1400, early.size() - at));
+    c.packet(u8(p), p.size(), false);
+  }
+  for (size_t i = 0; i < packs.size(); ++i) {
+    const size_t count = (packs[i].size() + 1399) / 1400;
+    for (size_t k = 0; k < count; ++k, ++number) {
+      if ((i == 1 && k == 1) || (i == 2 && k + 1 == count) || (i == 4 && k == 0)) {
+        lost = true;
+        continue;
+      }
+      const auto part = packs[i].substr(k * 1400, 1400);
+      const auto p = rtp(96, k + 1 == count, number, static_cast<uint32_t>(90000 + i * 3600), 7, part.data(), part.size());
+      c.packet(u8(p), p.size(), std::exchange(lost, false));
+    }
+  }
+  bytes->close();
+  std::string out(packs[0].size() * 2, 0);
+  out.resize(static_cast<size_t>(bytes->read(reinterpret_cast<uint8_t*>(out.data()), static_cast<int>(out.size()))));
+  CHECK(out == packs[0] + packs[3] + packs[5]);
+}
+
+static void sipMessages() {
+  using namespace gb;
+  const std::string text = "MESSAGE sip:34020000002000000001@3402000000 SIP/2.0\r\nv: SIP/2.0/UDP 10.0.0.9:5060;rport;branch=z9hG4bK1\r\nf: \"Gate; <1>\" <sip:34020000001320000001@3402000000>;tag=77\r\nt: <sip:34020000002000000001@3402000000>\r\n"
+                           "i: abc\r\nCSeq: 1\r\n MESSAGE\r\nContact: <sip:34020000001320000001@10.0.0.9:5060>;expires=60\r\nl: 5\r\n\r\nhellomore";
+  const auto m = SipMessage::parse(text);
+  CHECK(m && m->isRequest() && m->method == "MESSAGE" && m->body == "hello" && m->header("Call-ID") == "abc" && m->header("CSEQ") == "1 MESSAGE" && sipParameter(m->header("via"), "branch") == "z9hG4bK1");
+  CHECK(sipUser(m->header("to")) == "34020000002000000001" && sipParameter(m->header("contact"), "expires") == "60" && sipParameter(m->header("contact"), "tag").empty());
+  const auto a = SipMessage::parse(m->answer(200).write());
+  CHECK(a && a->status == 200 && a->reason == "OK" && a->header("from") == m->header("from") && a->header("to").find(";tag=") != std::string::npos && a->header("via") == m->header("via"));
+  for (const char* bad : {"", "\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "SIP/2.0 99 X\r\nVia: a\r\nCall-ID: b\r\nCSeq: 1 A\r\nFrom: c\r\nTo: d\r\n\r\n", "REGISTER sip:a SIP/2.0\r\nVia: x\r\n\r\n"}) CHECK(!SipMessage::parse(bad));
+
+  // An endpoint against a socket that loses messages
+  vss::net::initSockets();
+  std::atomic<int> handled{0};
+  int port = 0;
+  {
+    vss::net::UdpSocket s;
+    CHECK(s.bind("127.0.0.1", 0));
+    port = s.localPort();
+  }
+  SipEndpoint own("127.0.0.1", port, [&](const SipMessage& r, const SipPeer&) -> std::optional<SipMessage> { return ++handled, r.answer(200); }, [](const std::string&) { return "127.0.0.1"; });
+  CHECK(own.start());
+  vss::net::UdpSocket other;
+  CHECK(other.bind("127.0.0.1", 0));
+  const SipPeer there{"127.0.0.1", other.localPort(), false, {}};
+  const auto next = [&](int ms = 3000) -> std::optional<SipMessage> {
+    char buf[8192];
+    std::string ip;
+    int from = 0;
+    const int n = other.recvFrom(buf, sizeof(buf), &ip, &from, ms);
+    return n > 0 ? SipMessage::parse({buf, static_cast<size_t>(n)}) : std::nullopt;
+  };
+  const auto say = [&](const std::string& t) { other.sendTo("127.0.0.1", port, t.data(), t.size()); };
+  SipDialog d("sip:a@x", "sip:b@x", "sip:b@127.0.0.1");
+  auto call = std::async(std::launch::async, [&] { return own.request(d.request("INVITE"), there, 5000); });
+  const auto first = next(), second = next();
+  CHECK(first && second && first->header("via") == second->header("via"));  // repeated
+  const auto yes = first ? first->answer(200).write() : "";
+  say(yes);
+  const auto answer = call.get();
+  CHECK(answer && answer->status == 200);
+  if (answer) d.learn(*answer);
+  own.acknowledge(d, there);
+  auto ack = next();
+  CHECK(ack && ack->method == "ACK" && ack->header("cseq") == "1 ACK" && ack->header("to").find(";tag=") != std::string::npos);
+  say(yes);  // the confirmation was lost
+  ack = next();
+  CHECK(ack && ack->method == "ACK");
+
+  // Accepted after we have given up: it must not go on without us.
+  SipDialog late("sip:a@x", "sip:c@x", "sip:c@127.0.0.1");
+  CHECK(!own.request(late.request("INVITE"), there, 300));
+  const auto invite = next();
+  if (invite) say(invite->answer(200).write());
+  ack = next();
+  const auto bye = next();
+  CHECK(ack && ack->method == "ACK" && bye && bye->method == "BYE" && bye->header("call-id") == late.callId && bye->header("cseq") == "2 BYE");
+
+  // The same request twice is handled once and answered twice, to where it came from.
+  handled = 0;
+  say(text);
+  const auto one = next();
+  say(text);
+  const auto two = next();
+  CHECK(one && two && one->write() == two->write() && handled == 1 && one->header("via").find(";rport=" + std::to_string(there.port)) != std::string::npos);
+  say("garbage that is long enough to be looked at\r\n\r\n");
+  own.stop();
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) return 2;
   av_log_set_level(AV_LOG_ERROR);
@@ -614,6 +867,13 @@ int main(int argc, char** argv) {
   urls();
   dash();
   onvifTexts();
+  deviceModes();
+  arrivalClock();
+  halfPictures();
+  gbTexts();
+  gbSessions();
+  gbPacks();
+  sipMessages();
   webrtcMessages();
   webrtcPeers(true, false);
   webrtcPeers(false, false);

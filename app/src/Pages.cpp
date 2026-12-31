@@ -29,6 +29,7 @@
 #include "Chart.h"
 #include "ControlPanel.h"
 #include "Dialogs.h"
+#include "SourcePages.h"
 #include "VideoView.h"
 
 using Level = Theme::Level;
@@ -960,7 +961,7 @@ SettingsPage::SettingsPage(Api& api, Relay& relay) : Page(api, relay) {
 
   f = section(tr("Ports"));
   const QPair<QString, QString> ports[] = {{"https", tr("HTTPS: this program, HLS, DASH, keys")}, {"http", tr("HTTP, only for this computer")}, {"rtsps", "RTSPS"}, {"rtsp", "RTSP"},
-                                           {"rtmps", "RTMPS"}, {"rtmp", "RTMP"}, {"srt", "SRT (UDP)"}, {"webrtc", "WebRTC (UDP)"}, {"onvif", tr("ONVIF, for video management systems")}};
+                                           {"rtmps", "RTMPS"}, {"rtmp", "RTMP"}, {"srt", "SRT (UDP)"}, {"webrtc", "WebRTC (UDP)"}, {"onvif", tr("ONVIF, for video management systems")}, {"sip", tr("GB/T 28181 (UDP and TCP)")}};
   for (const auto& [id, text] : ports) {
     auto* s = spin(0, 65535, {}, tr("Off"));
     ports_.append({id, s});
@@ -975,6 +976,39 @@ SettingsPage::SettingsPage(Api& api, Relay& relay) : Page(api, relay) {
   f->addRow(tr("SRT latency"), latency_ = spin(20, 10000, " ms"));
   f->addRow("", newHint(tr("About four times the round trip time of the slowest receiver.")));
 
+  f = section("GB/T 28181");
+  f->addRow(gb_ = new QCheckBox(tr("Cameras and recorders can register with this relay, and the relay with platforms")));
+  gb_->setObjectName("gbEnabled");
+  f->addRow(tr("Id of this relay"), gbId_ = new QLineEdit);
+  f->addRow("", newHint(tr("20 digits. The first 10 are the domain.")));
+  f->addRow(tr("Password for cameras"), gbPassword_ = new QLineEdit);
+  f->addRow(tr("Video ports from"), gbMedia_ = spin(1024, 65035));
+  f->addRow("", newHint(tr("500 ports, UDP and TCP. GB/T 28181 has no encryption between the camera and the relay.")));
+  platformList_ = new QListWidget;
+  platformList_->setMaximumHeight(120);
+  platformList_->setAccessibleName(tr("Platforms"));
+  platformList_->setObjectName("platforms");
+  auto* pl = new QVBoxLayout;
+  pl->addWidget(platformList_);
+  auto* pb = new QHBoxLayout;
+  pb->setSpacing(8);
+  auto* addPlatform = button(tr("Add platform …"));
+  addPlatform->setObjectName("addPlatform");
+  auto* changePlatform = button(tr("Edit …"));
+  auto* removePlatform = button(tr("Remove"));
+  for (auto* b : {addPlatform, changePlatform, removePlatform}) pb->addWidget(b);
+  pb->addStretch();
+  pl->addLayout(pb);
+  pl->addWidget(newHint(tr("There the relay appears as a recorder with the cameras that you choose.")));
+  f->addRow(tr("Platforms"), pl);
+  connect(addPlatform, &QPushButton::clicked, this, [this] { editPlatform(-1); });
+  connect(changePlatform, &QPushButton::clicked, this, [this] { if (platformList_->currentRow() >= 0) editPlatform(platformList_->currentRow()); });
+  connect(platformList_, &QListWidget::itemDoubleClicked, this, [this] { editPlatform(platformList_->currentRow()); });
+  connect(removePlatform, &QPushButton::clicked, this, [this] {
+    if (const int i = platformList_->currentRow(); i >= 0) platforms_.removeAt(i);
+    showPlatforms();
+  });
+
   f = section(tr("Keys and certificates"));
   f->addRow(tr("Change the signing key every"), signing_ = spin(0, 8784, " h", tr("Only by hand")));
   f->addRow(tr("Change the server certificate every"), certificate_ = spin(1, 360, tr(" days")));
@@ -984,6 +1018,7 @@ SettingsPage::SettingsPage(Api& api, Relay& relay) : Page(api, relay) {
   auto* tl = new QVBoxLayout;
   tl->addWidget(trusted_);
   auto* tb = new QHBoxLayout;
+  tb->setSpacing(8);
   auto* add = button(tr("Add from file …"));
   auto* remove = button(tr("Remove"));
   tb->addWidget(add);
@@ -1002,6 +1037,7 @@ SettingsPage::SettingsPage(Api& api, Relay& relay) : Page(api, relay) {
   auto* choose = button(tr("Choose files …"));
   auto* clear = button(tr("Use the one of the relay"));
   auto* ob = new QHBoxLayout;
+  ob->setSpacing(8);
   ob->addWidget(choose);
   ob->addWidget(clear);
   ob->addStretch();
@@ -1053,6 +1089,13 @@ void SettingsPage::opened() {
     httpBind_->setText(loaded_["http_bind"].toString());
     for (const auto& [id, s] : ports_) s->setValue(loaded_["ports"][id].toInt());
     discovery_->setChecked(loaded_["discovery"].toBool());
+    const auto gb = loaded_["gb28181"].toObject();
+    gb_->setChecked(gb["enabled"].toBool());
+    gbId_->setText(gb["id"].toString());
+    gbPassword_->setText(gb["password"].toString());
+    gbMedia_->setValue(gb["media_port"].toInt());
+    platforms_ = gb["platforms"].toArray();
+    showPlatforms();
     latency_->setValue(loaded_["srt_latency_ms"].toInt());
     signing_->setValue(loaded_["signing_hours"].toInt());
     certificate_->setValue(loaded_["certificate_days"].toInt());
@@ -1063,6 +1106,31 @@ void SettingsPage::opened() {
     showTrusted();
     setCertificateText();
   });
+}
+
+void SettingsPage::editPlatform(int index) {
+  auto* d = new PlatformDialog(index < 0 ? QJsonObject() : platforms_[index].toObject(), relay_.status["cameras"].toArray(), this);
+  d->setAttribute(Qt::WA_DeleteOnClose);
+  connect(d, &QDialog::accepted, this, [this, d, index] {
+    if (index < 0 || index >= platforms_.size()) platforms_.append(d->value());
+    else platforms_[index] = d->value();
+    showPlatforms();
+  });
+  d->open();
+}
+void SettingsPage::showPlatforms() {
+  const int now = platformList_->currentRow();
+  while (platformList_->count() > platforms_.size()) delete platformList_->takeItem(platformList_->count() - 1);
+  while (platformList_->count() < platforms_.size()) platformList_->addItem(QString());
+  for (int i = 0; i < platforms_.size(); ++i) {
+    const auto p = platforms_[i].toObject();
+    QString state = p["key"].toString().isEmpty() ? tr("not saved yet") : p["enabled"].toBool() ? tr("connecting") : tr("switched off");
+    for (const QJsonValue s : relay_.status["gb28181"].toObject()["platforms"].toArray())
+      if (s["key"] == p["key"]) state = s["state"] == "registered" ? tr("registered") : s["error"].toString().isEmpty() ? tr("connecting") : s["error"].toString();
+    const auto text = QStringLiteral("%1 (%2): %3").arg(p["name"].toString(), p["host"].toString(), state);
+    if (platformList_->item(i)->text() != text) platformList_->item(i)->setText(text);
+  }
+  if (now >= 0 && now < platformList_->count()) platformList_->setCurrentRow(now);
 }
 
 static QString nameOf(const QSslCertificate& c) {
@@ -1093,7 +1161,8 @@ void SettingsPage::save() {
   for (const auto& [id, s] : ports_) ports[id] = s->value();
   QByteArray roots;
   for (const auto& c : roots_) roots += c.toPem();
-  const QJsonObject body{{"name", name_->text()}, {"public_host", host_->text()}, {"bind", bind_->text()}, {"http_bind", httpBind_->text()}, {"ports", ports}, {"discovery", discovery_->isChecked()}, {"srt_latency_ms", latency_->value()},
+  const QJsonObject body{{"name", name_->text()}, {"public_host", host_->text()}, {"bind", bind_->text()}, {"http_bind", httpBind_->text()}, {"ports", ports}, {"discovery", discovery_->isChecked()},
+                         {"gb28181", QJsonObject{{"enabled", gb_->isChecked()}, {"id", gbId_->text().trimmed()}, {"password", gbPassword_->text()}, {"media_port", gbMedia_->value()}, {"platforms", platforms_}}}, {"srt_latency_ms", latency_->value()},
                          {"signing_hours", signing_->value()}, {"certificate_days", certificate_->value()}, {"trusted_roots", QString::fromLatin1(roots)}, {"tls_cert", certPem_}, {"tls_key", keyPem_},
                          {"log_level", log_->currentData().toString()}};
   api_.put(this, "/api/settings", body, [this, ports](const QJsonValue& r) {

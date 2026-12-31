@@ -121,6 +121,31 @@ std::string replaceAll(std::string s, std::string_view from, std::string_view to
   return s;
 }
 
+size_t utf8Length(std::string_view s) {
+  const auto at = [&](size_t i) { return i < s.size() ? static_cast<uint8_t>(s[i]) : 0; };
+  const auto next = [&](size_t i, int from = 0x80, int to = 0xBF) { return at(i) >= from && at(i) <= to; };
+  const int c = at(0);
+  if (s.empty()) return 0;
+  if (c < 0x80) return 1;
+  if (c >= 0xC2 && c <= 0xDF) return next(1) ? 2 : 0;
+  if (c >= 0xE0 && c <= 0xEF) return next(1, c == 0xE0 ? 0xA0 : 0x80, c == 0xED ? 0x9F : 0xBF) && next(2) ? 3 : 0;
+  if (c >= 0xF0 && c <= 0xF4) return next(1, c == 0xF0 ? 0x90 : 0x80, c == 0xF4 ? 0x8F : 0xBF) && next(2) && next(3) ? 4 : 0;
+  return 0;
+}
+
+std::string plainText(std::string_view s, size_t most) {
+  std::string out;
+  while (!s.empty()) {
+    const size_t n = utf8Length(s);
+    const auto c = static_cast<uint8_t>(s[0]);
+    const auto piece = !n ? std::string_view("?") : c < 0x20 || c == 0x7F ? std::string_view(" ") : s.substr(0, n);
+    if (out.size() + piece.size() > most) break;
+    out += piece;
+    s.remove_prefix(n ? n : 1);
+  }
+  return trim(out);
+}
+
 std::string urlEncode(std::string_view s, bool keepSlash) {
   static const char* hex = "0123456789ABCDEF";
   std::string out;
