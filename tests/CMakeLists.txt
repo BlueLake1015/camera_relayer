@@ -37,6 +37,15 @@ endif()
 if(CMAKE_CROSSCOMPILING)
   return()
 endif()
+
+# The version in CMakeLists.txt is the one that CHANGELOG.md describes at the top.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/CHANGELOG.md")
+file(STRINGS "${PROJECT_SOURCE_DIR}/CHANGELOG.md" newest REGEX "^## " LIMIT_COUNT 1)
+string(REGEX REPLACE "^## ([^ ]+).*" "\\1" newest "${newest}")
+string(REPLACE "." "[.]" newest "${newest}")
+add_test(NAME version COMMAND camera-relayer --version)
+set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "^camera-relayer ${newest}[\r\n]*$")
+
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
   add_test(NAME unit COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/unit.py" $<TARGET_FILE:relay_unit> "${RELAY_SDK}")

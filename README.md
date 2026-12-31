@@ -27,8 +27,8 @@ so it also runs on a server or as a service. **`camera-relayer-ui`** is the inte
 **Linux** (x64, Ubuntu 24.04 or newer): unpack the package and start the interface.
 
 ```bash
-tar xf camera-relayer-1.0.0-linux-x64.tar.gz
-camera-relayer-1.0.0-linux-x64/bin/camera-relayer-ui
+tar xf camera-relayer-*-linux-x64.tar.gz
+camera-relayer-*-linux-x64/bin/camera-relayer-ui
 ```
 
 **Windows** (x64, 10 / Server 2019 or newer, with the
@@ -326,11 +326,23 @@ scripts/remote_windows.sh user@windows-pc ~/.ssh/key -VS 2022 -Test -Package
 `cmake --preset vs2022 -DCMAKE_PREFIX_PATH=C:\Qt\6.8.3\msvc2022_64` creates a solution for Visual
 Studio in `build-vs2022`. The preset `windows-cross` compiles the relay with MinGW on Linux.
 
-The tests need Python 3 and take about two minutes:
+### Version
+
+The version is in the line `project(... VERSION ...)` of [CMakeLists.txt](CMakeLists.txt) and nowhere else.
+`camera-relayer --version`, **Help > About**, the ONVIF and GB/T 28181 device information and the names of the
+packages take it from there. For a new version, change the number and describe what is new at the top of
+[CHANGELOG.md](CHANGELOG.md); the test `version` fails if the two differ. The numbers follow
+[Semantic Versioning](https://semver.org): the first one changes if settings or addresses of earlier versions
+do not work any more, the second one with new functions, the third one with corrections.
+
+### Tests
+
+They need Python 3 and take about two minutes:
 
 | Test | |
 |---|---|
 | `unit` | SRTP against RFC 3711, signatures across key changes and with manipulated video, TLS key updates, stored secrets, input validation, DASH manifests, STUN against RFC 5769, WebRTC connections, ONVIF logins and filters, choice of a picture format, times of devices, interlaced pictures, SIP with lost messages, texts and streams of GB/T 28181 |
+| `version` | The program has the version at the top of CHANGELOG.md |
 | `e2e_chain` | One relay receives from another over all six protocols during changes of all keys |
 | `e2e_players` | FFmpeg records every protocol across a key change, and the signatures of the recordings are checked |
 | `e2e_inputs` | Unencrypted sources, refused access, revoked keys, restart |

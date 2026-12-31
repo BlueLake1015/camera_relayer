@@ -27,6 +27,7 @@ remote "powershell -NoProfile -ExecutionPolicy Bypass -File C:/camera-relayer/sc
 case " $* " in *" -Package "*)
   mkdir -p dist
   vs=2022; [[ " $* " == *" -VS 2026 "* ]] && vs=2026
-  remote "cd /d C:\\camera-relayer\\dist\\vs$vs && tar -cf - *.zip" | tar -xf - -C dist
-  ls -lh dist/*.zip ;;
+  name="camera-relayer-$(sed -n 's/^project(.*VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)-win64.zip"
+  remote "cd /d C:\\camera-relayer\\dist\\vs$vs && tar -cf - $name" | tar -xf - -C dist
+  ls -lh "dist/$name" ;;
 esac

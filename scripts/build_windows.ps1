@@ -27,7 +27,8 @@ else { Run "$bin\cmake.exe" --preset "vs$VS" -DRELAY_BUILD_UI=ON "-DCMAKE_PREFIX
 Run "$bin\cmake.exe" --build --preset "vs$VS" --parallel $Jobs "--" "/p:CL_MPCount=$Jobs" /nologo /v:minimal
 if ($Test) { Run "$bin\ctest.exe" --preset "vs$VS" -j 4 }
 if ($Package) {
-  $name = "camera-relayer-1.0.0-win64"
+  $version = (Select-String -Path CMakeLists.txt -Pattern '^project\(.* VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+  $name = "camera-relayer-$version-win64"
   $stage = "dist\vs$VS\$name"
   if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
   Run "$bin\cmake.exe" --install "build-vs$VS" --config Release --prefix $stage

@@ -14,5 +14,5 @@ using vss::json;
 namespace fs = std::filesystem;
 namespace crypto = vss::crypto;
 namespace util = vss::util;
-inline constexpr const char* kVersion = "1.0.0";
+extern const char* const kVersion;  // from CMakeLists.txt
 }  // namespace relay
