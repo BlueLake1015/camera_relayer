@@ -73,7 +73,8 @@ class Registrar {
     int number = 0;
     size_t total = 0;
     std::vector<Channel> channels;
-    int64_t atMs = 0;
+    int64_t atMs = 0;  // when it was asked, or the last message has come. 0: there will be none
+    bool silent() const { return !total && channels.empty(); }
   };
   SipMessage registered(const SipMessage& m, const SipPeer& from);
   void message(const vss::xml::Node& x, const std::string& device);

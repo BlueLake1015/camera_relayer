@@ -207,12 +207,14 @@ The relay can also register with a platform, like a recorder: **Settings > GB/T 
 needs the address of the platform, both ids and the password. Choose the cameras that the platform gets; each
 has an id there, which you can enter if the platform prescribes them. The platform calls for the video over
 UDP or TCP. It is told about alarms and about cameras that come and go, and may move the cameras and speak
-through them if you allow that.
+through them if you allow that. Platforms without a list of cameras, such as SRS, call the device itself: give
+them only one camera.
 
 GB/T 28181 has no encryption, and only the registration needs a password: use it in networks that you
 trust, or through a VPN. Therefore a platform only gets cameras whose encryption is switched off. The
-signature stays in the video. This was tested with a simulated platform and simulated cameras, not with
-products.
+signature stays in the video, if the platform does not remove it like SRS does. This was tested with a simulated
+platform and simulated cameras, and over TCP with SRS 6 and its camera simulator, but not with devices of
+manufacturers.
 
 ## Receivers
 

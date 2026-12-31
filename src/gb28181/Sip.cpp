@@ -260,6 +260,8 @@ void SipEndpoint::received(std::string_view text, const SipPeer& from) {
   if (!m->isRequest()) return answered(*m, from);
   // Answers go back the way the request came, whatever address the sender believes to have.
   if (auto via = m->header("via"); !via.empty()) {
+    const auto others = via.substr(std::min(via.find(','), via.size()));  // of those who passed it on
+    via.resize(via.size() - others.size());
     const auto low = util::toLower(via);
     for (const std::string empty : {";rport=;", ";rport;", ";rport"}) {
       const auto at = low.find(empty);
@@ -268,7 +270,7 @@ void SipEndpoint::received(std::string_view text, const SipPeer& from) {
       break;
     }
     if (low.find(";received=") == low.npos) via += ";received=" + from.ip;
-    m->set("Via", via);
+    m->set("Via", via + others);
   }
   const auto key = transaction(*m);
   std::string again;

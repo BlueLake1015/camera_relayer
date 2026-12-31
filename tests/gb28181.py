@@ -230,10 +230,12 @@ class Video:
 # ---------------------------------------------------------------- a camera
 
 class Camera(Endpoint):
-    """Registers with the relay and does what it says. `channels`: {id: name} of a recorder."""
+    """Registers with the relay and does what it says. `channels`: {id: name} of a recorder.
+    `simple`: only knows calls, and accepts them without a description, like the simulator of SRS."""
 
-    def __init__(self, id, server, password, video, tcp=False, channels=None, sound=True, lose=0, shuffle=False, algorithm="MD5"):
+    def __init__(self, id, server, password, video, tcp=False, channels=None, sound=True, lose=0, shuffle=False, algorithm="MD5", simple=False):
         super().__init__(id)
+        self.simple = simple
         self.server_id, self.password, self.video, self.sound, self.lose, self.shuffle = server[0], password, video, sound, lose, shuffle
         self.channels = channels or {id: "Camera " + id[-3:]}
         self.to = ("127.0.0.1", server[1])
@@ -271,6 +273,8 @@ class Camera(Endpoint):
             if call := self.calls.pop(m["Call-ID"], None):
                 call["stop"].set()
             return (200,)
+        if self.simple:
+            return None
         if m.method == "SUBSCRIBE":
             self.subscribed.append(m.xml("CmdType"))
             return (200,)
@@ -315,7 +319,8 @@ class Camera(Endpoint):
         # Behind a router a camera names an address that nobody can reach.
         sdp = f"v=0\r\no={channel} 0 0 IN IP4 192.0.2.9\r\ns=Play\r\nc=IN IP4 {'127.0.0.1' if server else '192.0.2.9'}\r\nt=0 0\r\nm=video {own} {'TCP/' if tcp else ''}RTP/AVP 96\r\na=rtpmap:96 PS/90000\r\na=sendonly\r\n" + (f"a=setup:{'active' if passive else 'passive'}\r\n" if tcp else "") + f"y={ssrc:010}\r\n"
         self.send(message("SIP/2.0 100 Trying", [(n, v) for n, v in m.headers if n.lower() in ("via", "from", "to", "call-id", "cseq")]), to)
-        self.answer(m, to, 200, [("Contact", f"<sip:{channel}@192.0.2.9:5060>"), ("Content-Type", "application/sdp")], sdp.encode())
+        described = [("Contact", f"<sip:{channel}@192.0.2.9:5060>"), ("Content-Type", "application/sdp")], sdp.encode()
+        self.answer(m, to, 200, *([[], b""] if self.simple else described))
         if not ack.wait(5):
             return
         if server:

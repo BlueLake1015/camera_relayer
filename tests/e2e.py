@@ -1214,11 +1214,14 @@ def gb28181():
     add("shaky", shaky, shaky.id, "udp")
     add("yard", recorder, yard, "tcp")
     add("park", recorder, park, "tcp-active", stream=1)
-    a.wait(["dome", "shaky", "yard", "park"])
+    simple = gb.Camera("34020000001320000103", server, password, h264, tcp=True, simple=True)
+    simple.register()
+    add("simple", simple, simple.id, "tcp")
+    a.wait(["dome", "shaky", "yard", "park", "simple"])
     # They begin with what has come while FFmpeg looked at the stream.
     until(lambda: all(20 < c["fps"] < 30 for c in a.cameras().values()), 15)
     cams = a.cameras()
-    for id, codecs in {"dome": ["h264", "pcm_alaw"], "shaky": ["h264"], "yard": ["hevc", "pcm_alaw"], "park": ["hevc", "pcm_alaw"]}.items():
+    for id, codecs in {"dome": ["h264", "pcm_alaw"], "shaky": ["h264"], "simple": ["h264", "pcm_alaw"], "yard": ["hevc", "pcm_alaw"], "park": ["hevc", "pcm_alaw"]}.items():
         c = cams[id]
         check([t["codec"] for t in c["tracks"]] == codecs and 20 < c["fps"] < 30 and c["tracks"][0]["width"] == 640, f"'{id}': {[t['codec'] for t in c['tracks']]}, {c['fps']} fps")
     subject, sdp = dome.invites[0]["Subject"], dome.invites[0].body.decode()
@@ -1273,6 +1276,10 @@ def gb28181():
     status, j = a.ask("POST", "/control/yard/talk", {}, control)
     check(status == 409 and "loudspeaker" in j["error"], f"a camera without a loudspeaker: {j}")
 
+    # ---- a camera that answers no questions
+    listed = lambda: next(([c["id"] for c in d["cameras"]] for d in a.api("POST", "/api/gb28181/find", {})["devices"] if d["id"] == simple.id), None)
+    check(until(listed, 12) == [simple.id], f"a camera that answers no questions is listed as itself: {listed()}")
+
     # ---- interruptions
     calls = len(dome.invites)
     dome.hang_up()
@@ -1307,14 +1314,16 @@ def platforms():
     b.wait(["dome"])
     until(lambda: b.cameras()["dome"]["control"]["ptz"] and b.cameras()["dome"]["control"]["talk"])
     trusted, watching, strict = gb.Platform("11000000002000000001", "p1 secret"), gb.Platform("12000000002000000002", "p2 secret", "SM3"), gb.Platform("13000000002000000003", "p3 secret")
+    plain = gb.Platform("14000000002000000004", "p4 secret")  # has no list of cameras, like SRS
     link = lambda p, device, password, **more: {"host": "127.0.0.1", "port": p.port, "server_id": p.id, "device_id": device, "password": password, "channels": [{"camera": c} for c in ("feed", "secret", "dome")], **more}
     device = "34020000001180000009"
     settings = b.api("GET", "/api/settings")
-    settings["gb28181"]["platforms"] = [link(trusted, device, "p1 secret", control=True), link(watching, device, "p2 secret", transport="tcp"), link(strict, device, "not this")]
+    settings["gb28181"]["platforms"] = [link(trusted, device, "p1 secret", control=True), link(watching, device, "p2 secret", transport="tcp"), link(strict, device, "not this"),
+                                        dict(link(plain, device, "p4 secret", transport="tcp"), channels=[{"camera": "feed"}])]
     b.api("PUT", "/api/settings", settings)
-    check(until(lambda: trusted.devices and watching.devices and trusted.keepalives and watching.keepalives), "the relay registers with two platforms, over UDP with MD5 and over TCP with SM3")
+    check(until(lambda: trusted.devices and watching.devices and plain.devices and trusted.keepalives and watching.keepalives), "the relay registers with two platforms, over UDP with MD5 and over TCP with SM3")
     links = {l["name"]: l for l in b.api("GET", "/api/status")["gb28181"]["platforms"]}
-    check(strict.failures == 1 and [l["state"] for l in b.api("GET", "/api/status")["gb28181"]["platforms"]] == ["registered", "registered", "connecting"] and "password" in b.api("GET", "/api/status")["gb28181"]["platforms"][2]["error"], f"one refuses the password, and is not asked again and again: {strict.failures}")
+    check(strict.failures == 1 and [l["state"] for l in b.api("GET", "/api/status")["gb28181"]["platforms"]] == ["registered", "registered", "connecting", "registered"] and "password" in b.api("GET", "/api/status")["gb28181"]["platforms"][2]["error"], f"one refuses the password, and is not asked again and again: {strict.failures}")
     listed = {}
     for m in trusted.query(device, "Catalog", want=3):
         listed[re.findall(r"<Item>\s*<DeviceID>(\d+)", m.text())[0]] = (m.xml("Name"), m.xml("Status"), m.xml("PTZType"))
@@ -1334,6 +1343,8 @@ def platforms():
         steady = all(2000 < y - x < 6000 for x, y in zip(times, times[1:]))
         check(status == 200 and whole and types == {0xE0: 0x1B, 0xC0: 0x90} and frames >= 90 and steady and len(sound) > 24000 and "error" not in p.lower(), f"{way} to platform {platform.id[:2]}: {frames} pictures, {len(sound) / 8000:.1f} s of sound, {types}")
     together(*(lambda p=p, way=way: video(p, way) for p in (trusted, watching) for way in ("udp", "tcp", "tcp-active")))
+    status, data, whole = plain.play(device, device, "tcp", 2)
+    check(status == 200 and whole and len(data) > 50000 and trusted.play(device, device, "tcp", 1)[0] == 404, f"a platform that calls the device gets its only camera, but not one of several: {status}, {len(data)} bytes")
     check(trusted.play(device, ids["secret"], "udp", 1)[0] == 404, "an encrypted camera is refused, because GB/T 28181 is not encrypted")
     check(trusted.play(device, ids["feed"], "udp", 1, "Playback")[0] == 488, "there are no recordings")
 

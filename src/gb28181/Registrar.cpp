@@ -85,9 +85,9 @@ void Registrar::tick() {
         changed = true;
         gone.push_back((d.name.empty() ? id : d.name + " (" + id + ")"));
       }
-      // The rest of a list may have been lost.
-      if (const auto c = collections_.find(id); c != collections_.end() && c->second.atMs && now - c->second.atMs > 4000) {
-        finish(c->second, d);
+      // The rest of a list may have been lost. Simple cameras do not even answer: they have only themselves.
+      if (const auto c = collections_.find(id); c != collections_.end() && now - c->second.atMs > (c->second.silent() ? 8000 : 4000)) {
+        if (!c->second.silent() || (d.channels.empty() && isCamera(id))) finish(c->second, d);
         collections_.erase(c);
       }
     }
@@ -399,13 +399,27 @@ void Registrar::control(const std::string& device, const std::string& channel, c
 }
 
 void Registrar::askAll(const std::string& device) {
-  tell(device, writeXml("Query", "DeviceInfo", nextNumber(), device));
+  if (const auto d = this->device(device); !d || !d->online) return;
+  // Not every device knows every question.
+  const auto ask = [&](const std::string& what, int number) {
+    try {
+      tell(device, writeXml("Query", what, number, device));
+      return true;
+    } catch (const std::invalid_argument& e) {
+      LOGD("gb28181", "{}, {}: {}", device, what, e.what());
+      return false;
+    }
+  };
+  ask("DeviceInfo", nextNumber());
   const int number = nextNumber();
   {
     std::lock_guard lock(mu_);
-    collections_[device] = {number, 0, {}, 0};
+    collections_[device] = {number, 0, {}, util::nowMs()};
   }
-  tell(device, writeXml("Query", "Catalog", number, device));
+  if (!ask("Catalog", number)) {
+    std::lock_guard lock(mu_);
+    if (const auto c = collections_.find(device); c != collections_.end() && c->second.number == number && c->second.silent()) c->second.atMs = 0;
+  }
   // Alarms: some devices only send them to whoever has subscribed.
   const auto d = this->device(device);
   if (!d) return;

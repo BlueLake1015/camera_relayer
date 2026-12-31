@@ -77,7 +77,9 @@ void Source::session(Core& core) {
   SipMessage answer;
   const auto call = registrar.invite(address_.device, address_.channel, sdp, ssrc, &answer, &stop_);
   const std::shared_ptr<void> goodbye(nullptr, [&](void*) { registrar.hangUp(*call); });
-  const auto remote = Session::parse(answer.body, false);
+  auto remote = Session::parse(answer.body, false);
+  // Simple cameras only say yes. Then they send what they were asked for.
+  if (!remote && util::trim(answer.body).empty() && address_.way != Way::Connect) remote = Session{};
   if (!remote) bad("The camera does not say what it sends");
   // Behind a router a camera only knows its inner address.
   std::vector<std::string> from = {device->peer.ip};

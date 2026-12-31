@@ -215,6 +215,11 @@ std::string Link::cameraOf(const std::string& channel) const {
   return {};
 }
 
+// Some platforms have no list of cameras and call the device. That is clear if there is only one.
+std::string Link::cameraFor(const std::string& id) const {
+  return id == config_.deviceId && config_.channels.size() == 1 ? config_.channels.front().camera : cameraOf(id);
+}
+
 std::optional<SipMessage> Link::handle(const SipMessage& m, const SipPeer& from) {
   if (m.method == "INVITE") return invited(m, from);
   if (m.method == "OPTIONS") return m.answer(200);
@@ -276,9 +281,9 @@ std::optional<SipMessage> Link::handle(const SipMessage& m, const SipPeer& from)
 SipMessage Link::invited(const SipMessage& m, const SipPeer& from) {
   // The camera is in the first line, in To, or only in the subject.
   auto channel = sipUser("<" + m.uri + ">");
-  if (cameraOf(channel).empty()) channel = sipUser(m.header("to"));
-  if (cameraOf(channel).empty()) channel = m.header("subject").substr(0, m.header("subject").find(':'));
-  const auto camera = cameraOf(channel);
+  if (cameraFor(channel).empty()) channel = sipUser(m.header("to"));
+  if (cameraFor(channel).empty()) channel = m.header("subject").substr(0, m.header("subject").find(':'));
+  const auto camera = cameraFor(channel);
   const auto info = camera.empty() ? std::nullopt : host_.info(camera);
   if (!info) return m.answer(404);
   if (!info->live) return m.answer(480);
@@ -358,7 +363,7 @@ void Link::message(const Node& x) {
     if (const auto code = x.path({"PTZCmd"}); !code.empty()) later([this, id, code] { move(id, code); });
   } else if (x.name == "Notify" && command == "Broadcast") {
     const auto source = x.path({"SourceID"}), target = x.path({"TargetID"});
-    const auto camera = cameraOf(target);
+    const auto camera = cameraFor(target);
     const auto control = camera.empty() || !config_.control || !host_.info(camera) ? nullptr : host_.control(camera);
     const bool can = control && control->status().value("talk", false);
     later([this, number, source, target, can] {
@@ -411,7 +416,7 @@ std::vector<std::pair<int, json>> Link::numbered(const json& presets) {
 }
 
 void Link::sendPresets(int number, const std::string& channel) {
-  const auto camera = cameraOf(channel);
+  const auto camera = cameraFor(channel);
   const auto control = camera.empty() || !config_.control || !host_.info(camera) ? nullptr : host_.control(camera);
   const auto ptz = control ? control->status()["ptz"] : json();
   std::string items;
@@ -422,7 +427,7 @@ void Link::sendPresets(int number, const std::string& channel) {
 }
 
 void Link::move(const std::string& channel, const std::string& code) {
-  const auto camera = cameraOf(channel);
+  const auto camera = cameraFor(channel);
   const auto o = readPtz(code);
   if (camera.empty() || !o || !config_.control || !host_.info(camera)) return;
   const auto control = host_.control(camera);
@@ -523,7 +528,7 @@ void Link::watch() {
 // ---------------------------------------------------------------- speaking
 
 void Link::speech(const std::string& source, const std::string& channel) {
-  const auto camera = cameraOf(channel);
+  const auto camera = cameraFor(channel);
   SipPeer to;
   {
     std::lock_guard lock(mu_);

@@ -86,6 +86,7 @@ class Link {
   std::shared_ptr<Stream> takeStream(const std::string& callId);
   void drop(const std::shared_ptr<Stream>& s, bool bye);
   std::string cameraOf(const std::string& channel) const;
+  std::string cameraFor(const std::string& id) const;  // also for platforms that only know the device itself
   std::string item(const GbPlatform::Channel& c, bool withStatus) const;
   static std::vector<std::pair<int, json>> numbered(const json& presets);
   std::string uri(const std::string& user) const { return "sip:" + user + "@" + config_.domain; }
